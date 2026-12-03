@@ -408,3 +408,5 @@ licence and intended-use terms of CellGemma, of any atlas or dataset you draw a
 baseline or signature from, and of any compound library you screen, before
 publishing or redistributing results. This software is provided as is, without
 warranty of any kind.
+
+**CellLab has no affiliation with Google.**
