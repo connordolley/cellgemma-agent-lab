@@ -6,8 +6,8 @@ experiment, scores how strongly the predicted transcriptional change opposes a
 disease signature, checks whether the runs agree with each other, and writes a
 record anyone else can re-run.
 
-It is a library and a command line tool. It does no reasoning: you — or an
-agent harness such as Claude Code — decide what to test and write it down as a
+It is a library and a command line tool. It does no reasoning: you or an
+agent harness such as Claude Code decide what to test and write it down as a
 manifest. CellLab executes that manifest and reports what came back.
 
 - Command: `cLab`
@@ -36,7 +36,7 @@ disagree with them on anything but vibes. With a manifest you can:
 
 - **Re-run their exact experiment.** `cLab reproduce <record>` loads their
   manifest, runs it again on your hardware along with the control arm the
-  record carried, and compares — including whether the two runs were even
+  record carried, and compares including whether the two runs were even
   formatted the same way. The replay is written beside the original, never over
   it, and it tells you that a fixed seed base makes agreement exact, so a
   replay checks the harness rather than re-testing the spread.
@@ -54,7 +54,7 @@ disagree with them on anything but vibes. With a manifest you can:
   and not only what worked.
 - **Know when the control was no control.** A manifest that differs only in
   its hypothesis sends the model identical bytes, because the hypothesis never
-  reaches it — so with the same seeds it returns identical runs and agrees
+  reaches it so with the same seeds it returns identical runs and agrees
   with the lead perfectly. `evaluate` refuses that pairing rather than
   reporting the agreement.
 
@@ -102,13 +102,13 @@ reversal score in [-1, 1] where positive means reversal, the spread across
 runs, the top-gene overlap between runs, the thresholds used, per-run detail,
 and a comparison against the hypothesis the manifest declared beforehand.
 
-`warnings` carries whatever argues against the headline number — runs that
+`warnings` carries whatever argues against the headline number runs that
 failed to parse, disagreement between runs, outputs that hit the token cap, a
 server whose gene lists contradict its own raw text. Read it before the score.
 
 **Which format the model speaks.** A *dialect* owns one model class's prompt
 template and output parsing, and nothing outside `cell_lab/dialects/` knows
-what a prompt looks like — there is a test asserting that. Two ship:
+what a prompt looks like there is a test asserting that. Two ship:
 
 | Dialect | Input | Output |
 | --- | --- | --- |
@@ -117,7 +117,7 @@ what a prompt looks like — there is a test asserting that. Two ship:
 
 A manifest names one in `model.dialect`, so it is inside the hash: two
 manifests naming different dialects are different experiments. The format
-itself lives in code, which is the point — supporting the next model of this
+itself lives in code, which is the point supporting the next model of this
 class is a new dialect module, not a new manifest field and not a change to
 scoring. `model.turn_prefix`, `turn_suffix` and `stop_token` remain as
 overrides for an odd checkpoint; empty means "whatever the dialect says", and
@@ -136,8 +136,8 @@ so if an implementation is edited without a version bump, `reproduce` returns
 `comparable: false` and names the drift rather than reporting a meaningless
 delta.
 
-Scoring never sees any of it. A dialect hands back a signed ranking — from
-emission order, or from real magnitudes when the model gives them — and the
+Scoring never sees any of it. A dialect hands back a signed ranking from
+emission order, or from real magnitudes when the model gives them and the
 reversal score reads only that.
 
 **Where the model runs.** Four backends:
@@ -167,7 +167,7 @@ cLab doctor               # what this machine can and cannot run
 The command is `cLab` (`clab` also works, and `cellLab` stays as a deprecated
 alias). The project is CellGemma Agent Lab; only the command got shorter.
 
-`doctor` reports the blockers all at once — a missing wheel, a missing token, a
+`doctor` reports the blockers all at once a missing wheel, a missing token, a
 GPU too small for the chosen precision, an endpoint that is not listening —
 rather than failing one at a time deep inside a model load.
 
@@ -181,7 +181,7 @@ cLab init --perturbation metformin --smiles 'CN(C)C(N)=NC(N)=N' \
 
 That writes `manifest.json` and `control.json`, runs the whole pipeline on the
 `fake` backend, and returns `needs_attention`: the list of fields still holding
-a placeholder. Nothing it produces is a result — the bundled presets are
+a placeholder. Nothing it produces is a result the bundled presets are
 **synthetic**, with real HGNC symbols in a hand-assembled order, and the
 preamble is a labelled placeholder. Both facts are part of the manifest hash
 and both appear in every `warnings` list, so a plumbing test cannot later be
@@ -247,7 +247,7 @@ one, because manifests are meant to be published.
 
 ### Agent frameworks
 
-The same verbs are exposed over MCP, with no SDK dependency — it is JSON-RPC
+The same verbs are exposed over MCP, with no SDK dependency it is JSON-RPC
 over stdio:
 
 ```bash
@@ -384,7 +384,7 @@ from `google/cellgemma-e4b` on an L4 is committed at
 `tests/fixtures/cellgemma_e4b_real_output.json` and the parser is tested
 against it. That run confirmed the `<|turn>` wrapper, the `+GENE`/`-GENE`
 format, hyphenated symbols like `MT-CO1`, and strict alternation of sign. It
-also showed the model does not stop on its own — it ran to the token cap — and
+also showed the model does not stop on its own it ran to the token cap and
 that an L4 in bfloat16 produces about 10.6 tokens/s, which is what makes
 `max_new_tokens` the dominant cost knob.
 
