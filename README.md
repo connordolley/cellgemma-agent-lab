@@ -6,7 +6,7 @@ experiment, scores how strongly the predicted transcriptional change opposes a
 disease signature, checks whether the runs agree with each other, and writes a
 record anyone else can re-run.
 
-It is a library and a command line tool. It does no reasoning: you or an
+It is a library and a command line tool. It does no reasoning, you or an
 agent harness such as Claude Code decide what to test and write it down as a
 manifest. CellLab executes that manifest and reports what came back.
 
