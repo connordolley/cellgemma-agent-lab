@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cellgemma-agent-lab"
+version = "0.1.0"
+description = "An agent loop that turns a literature lead into a pinned, repeatable CellGemma screen"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+local = ["torch", "transformers", "accelerate", "bitsandbytes"]
+dev = ["pytest"]
+
+[project.scripts]
+cLab = "cell_lab.cli:main"
+clab = "cell_lab.cli:main"
+cLab-mcp = "cell_lab.mcp_server:main"
+# deprecated aliases, for anything already scripted against the old name
+cellLab = "cell_lab.cli:main"
+cellLab-mcp = "cell_lab.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"cell_lab.presets" = ["data/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

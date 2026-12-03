@@ -1,0 +1,24 @@
+{
+  "note": "The first output anyone on this project has seen from the real model. Captured 2026-12-03 from google/cellgemma-e4b, bfloat16, 1x NVIDIA L4, transformers 4.57+, asia-northeast1. The prompt was a smoke test with no preamble and only 20 source genes, so the biology means nothing; the value is the FORMAT, which until now was inferred from the model card's prose.",
+  "request": {
+    "formatted_prompt": "<|turn>user\nCompound metformin\n\nSource: ACTB GAPDH EEF1A1 RPL13A COL1A1 COL1A2 COL3A1 FN1 SPARC VIM TAGLN ACTA2 IL6 CXCL8 CCL2 TIMP1 SERPINE1 POSTN LUM DCN\nMean Global prediction: \nTarget:\n<|turn>model\n",
+    "max_new_tokens": 256,
+    "temperature": 0.7,
+    "seed": 1
+  },
+  "observations": {
+    "wrapper": "The <|turn> wrapper produced a coherent response, confirming it over the <start_of_turn> spelling.",
+    "token_format": "Whitespace-separated +GENE / -GENE, as the parser assumed.",
+    "strict_alternation": "Output alternates +,-,+,- for its entire length. Rank is carried pairwise, not as one interleaved magnitude order.",
+    "hyphenated_symbols": "MT-CO1 and MT-ND6 appear, so a gene symbol can contain a hyphen.",
+    "truncated": "tokens == max_new_tokens: generation hit the cap rather than stopping at <|turn>.",
+    "throughput": "24.14 s for 256 tokens and 383.9 s for 4096 tokens on an L4 in bfloat16: 10.6 tokens/s, flat across both runs.",
+    "does_not_terminate": "A second run at max_new_tokens=4096 also hit the cap exactly, emitting 1911 genes in 383.9 s. The model does not stop on its own at any cap tried, so max_new_tokens alone decides list length and cost.",
+    "tokens_per_gene": "4096 tokens produced 1911 genes, about 2.14 tokens per gene. So a cap of 1024 yields roughly 480 genes and 512 yields roughly 240 - both well clear of a top-100 score."
+  },
+  "raw_response": "+PTPN2 -RND3 +SF3A2 -AHR +SLC7A5 -PDE4DIP +MT-CO1 -ATP2B1 +MT-ND6 -SERPINE2 +MSTO1 -CXCL3 +PTPRA -LIF +TIMP2 -CXCL8 +ACTN4 -NT5E +ITM2B -TRAF1 +SNRNP70 -DUSP6 +ADARB2 -SLC14A1 +P4HB -INHBA +SLC17A9 -IER3 +PLAG1 -RCAN1 +SIPA1L3 -SERPINB7 +FKBP10 -DUSP10 +PDXK -UNC5B +FAM168B -SMOX +ERGIC1 -IL11 +MGRN1 -IL1A +GEMIN4 -BACH1 +GOLGA8A -SLC7A11 +MAPK8IP3 -FEZ1 +GANAB -BIRC3 +PFDN4 -FHOD3 +AVL9 -E2F7 +SH3GLB1 -LPXN +FAM193B -DUSP5 +WASF2 -NAV3 +CREBZF -IL1B +TBC1D9B -ADGRL4 +CAPRIN1 -RFX8 +SSBP3 -POU2F2 +ARPC1A -TFPI2 +CDV3 -ADTRP +RIC1 -CDKN1A +POM121 -MMP1 +ESYT2 -CDC42EP3 +TMEM267 -NRP2 +RPL18A -ELOVL6 +SMG5 -MAP1B +EGFL8 -CD82 +LPCAT1 -LRRC49 +GOLGA1 -PIK3R3 +ELP3 -PHLDA1 +CDK16 -GUCY1B1 +PCCB -TCIM +PELP1 -ARMC9 +CLN3 -CCND3 +LNX2 -EPHB2 +STAM -ADGRA3 +PPP1CC -AMOTL1 +SRSF11 -ODC1 +TBC1D14 -IFNAR1 +ABCD4 -MAMLD1 +HDHD5 -ITPRIPL2 +RNF43 -GFPT2 +CABIN1 -DCBLD1 +RHOT1 -CCL3 +UBE2D2 -SLC22A4 +FSTL3 -TSC22D1 +NCKIPSD -RGS20 +KDM2B -ECE1",
+  "tokens": 256,
+  "elapsed_s": 24.14,
+  "model": "google/cellgemma-e4b",
+  "quantization": "none"
+}

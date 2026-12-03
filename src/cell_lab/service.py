@@ -1,0 +1,515 @@
+"""The service surface: ``evaluate``, ``probe`` and ``reproduce``.
+
+The calling agent owns the science: the lead, the hypothesis, the inputs, the
+manifest and what to do with the result. This module owns execution and
+evaluation: run the manifest the declared number of times, parse and rescore
+every output, judge stability, and return a result plus a reproducible record.
+It makes no scientific judgements and holds no state between calls.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .dialects import describe as describe_dialect
+from .loop import RunSet, declared_outcome, run_until_settled, verdict
+from .manifest import DecodingSpec, Manifest, ManifestError, StoppingPolicy
+from .prompt import build_prompt, dialect_for
+from .runners.base import Runner
+from .runners.factory import describe_config
+from .scaffold import is_placeholder_preamble
+from .score import Spread, reversal_score
+from .screen import Screen
+
+
+@dataclass
+class Result:
+    """What the agent gets back. JSON-serializable, and complete.
+
+    Everything the agent needs to decide its next step is here, including the
+    things that argue against the headline number: the spread, the gene
+    overlap, the parse failures, and whether the result matched the hypothesis
+    that was declared before the model ran.
+    """
+
+    run_set_id: str
+    outcome: str
+    verdict: str
+    spread: Spread | None
+    n_runs: int
+    against_declared_hypothesis: str
+    reproducible: bool
+    manifest_sha256: str = ""
+    control: dict[str, Any] | None = None
+    parse_failures: list[str] = field(default_factory=list)
+    per_run: list[dict[str, Any]] = field(default_factory=list)
+    record_path: str = ""
+    backend: dict[str, str] = field(default_factory=dict)
+    dialect: dict[str, Any] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+    claims: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        spread = self.spread
+        return {
+            "schema": "cellgemma-agent-lab/result/1",
+            "run_set_id": self.run_set_id,
+            "manifest_sha256": self.manifest_sha256,
+            "outcome": self.outcome,
+            "verdict": self.verdict,
+            "n_runs": self.n_runs,
+            "reproducible": self.reproducible,
+            "against_declared_hypothesis": self.against_declared_hypothesis,
+            "spread": None
+            if spread is None
+            else {
+                "median": spread.median,
+                "iqr": spread.iqr,
+                "low": spread.low,
+                "high": spread.high,
+                "gene_overlap": spread.gene_overlap,
+                "is_stable": spread.is_stable,
+                "judged_by": {
+                    "iqr_max": spread.iqr_max,
+                    "overlap_min": spread.overlap_min,
+                },
+            },
+            "control": self.control,
+            "parse_failures": self.parse_failures,
+            "per_run": self.per_run,
+            "record_path": self.record_path,
+            "backend": self.backend,
+            "dialect": self.dialect,
+            "warnings": self.warnings,
+            "claims": self.claims,
+        }
+
+
+def _per_run(runset: RunSet) -> list[dict[str, Any]]:
+    screen = runset.screen
+    rows = []
+    for i, (completion, prediction) in enumerate(
+        zip(runset.completions, runset.predictions)
+    ):
+        row: dict[str, Any] = {
+            "index": i,
+            "seed": completion.seed,
+            "elapsed_s": round(completion.elapsed_s, 3),
+            "tokens": completion.tokens,
+            "genes": len(prediction),
+            "dropped_tokens": prediction.dropped,
+            "out_of_vocab": list(prediction.out_of_vocab),
+        }
+        if screen.is_scored:
+            row["reversal_score"] = reversal_score(prediction, screen.up, screen.down)
+        rows.append(row)
+    return rows
+
+
+def _warnings(runset: RunSet) -> list[str]:
+    """Things the agent should weigh before believing the headline number."""
+    out: list[str] = []
+    screen = runset.screen
+
+    if runset.parse_failures:
+        out.append(
+            f"{len(runset.parse_failures)} of "
+            f"{len(runset.completions)} runs failed to parse"
+        )
+    if runset.spread is not None and not runset.spread.is_stable:
+        out.append(
+            "the runs disagree with each other: this is a fact about the "
+            "context, and drawing more samples is not the remedy"
+        )
+    if not screen.is_reproducible:
+        out.append("no manifest: this result is exploratory and not citable")
+
+    manifest = screen.manifest
+    if manifest is not None:
+        synthetic = [
+            name
+            for name, part in (
+                ("cell_context", manifest.cell_context),
+                ("disease_signature", manifest.disease_signature),
+            )
+            if getattr(part, "synthetic", False)
+        ]
+        if synthetic:
+            out.append(
+                f"synthetic input(s): {', '.join(synthetic)}. This exercises the "
+                "pipeline and measures nothing; the score is not a finding"
+            )
+        if is_placeholder_preamble(manifest.preamble):
+            out.append(
+                "the preamble is the scaffold placeholder, not the trained "
+                "template: the model was not prompted in the format it learned"
+            )
+    if screen.is_scored and runset.n and runset.n < 4:
+        out.append(f"only {runset.n} usable runs: too few to read a spread from")
+
+    mismatched = [
+        c for c in runset.completions if c.extra.get("gene_list_mismatch")
+    ]
+    if mismatched:
+        out.append(
+            f"{len(mismatched)} run(s): the server's own gene lists disagree with "
+            "its raw_response; scoring used raw_response"
+        )
+
+    top_k = screen.stopping.top_k
+    truncated = [
+        c
+        for c in runset.completions
+        if c.tokens and c.tokens >= screen.decoding.max_new_tokens
+    ]
+    short = [p for p in runset.predictions if len(p) < 2 * top_k]
+    if truncated and short:
+        out.append(
+            f"{len(truncated)} run(s) hit the {screen.decoding.max_new_tokens}-token "
+            f"cap and {len(short)} produced fewer than {2 * top_k} genes, so the "
+            f"top-{top_k} the score reads may itself be cut short"
+        )
+    return out
+
+
+def evaluate(
+    manifest: Manifest,
+    runner: Runner,
+    *,
+    control: Manifest | None = None,
+    vocabulary: set[str] | None = None,
+    record_dir: str | Path | None = None,
+    on_exists: str = "refuse",
+    on_block=None,
+) -> Result:
+    """Run a manifest the declared number of times and score it.
+
+    The manifest is the contract. The agent is responsible for producing a
+    valid one, including the hypothesis and the refutation it declared before
+    any model was called; this function refuses nothing and invents nothing.
+    """
+    if record_dir is not None:
+        from .record import check_destination
+
+        check_destination(record_dir, manifest.run_set_id, on_exists)
+
+    control_runset = None
+    if control is not None:
+        if build_prompt(control) == build_prompt(manifest):
+            raise ManifestError(
+                "the control sends the model the same prompt as the lead, so "
+                "it tests nothing and would agree with it by construction",
+                path="control",
+                expected="a control differing in something the model sees",
+                fix=(
+                    "Change the cell context, the perturbation or the "
+                    "preamble. Changing only the hypothesis is not enough: "
+                    "the hypothesis never reaches the model."
+                ),
+            )
+        control_runset = run_until_settled(runner, control, vocabulary=vocabulary)
+
+    runset = run_until_settled(
+        runner,
+        manifest,
+        control=control_runset,
+        vocabulary=vocabulary,
+        on_block=on_block,
+    )
+
+    result = Result(
+        run_set_id=manifest.run_set_id,
+        manifest_sha256=manifest.sha256(),
+        outcome=runset.outcome,
+        verdict=verdict(runset, control_runset),
+        spread=runset.spread,
+        n_runs=runset.n,
+        against_declared_hypothesis=declared_outcome(runset),
+        reproducible=True,
+        parse_failures=runset.parse_failures,
+        per_run=_per_run(runset),
+        backend=describe_config(runner),
+        dialect=describe_dialect(runset.screen.dialect),
+        warnings=_warnings(runset),
+    )
+
+    if control_runset is not None and control_runset.spread is not None:
+        result.control = {
+            "manifest_sha256": control.sha256(),
+            "median": control_runset.spread.median,
+            "iqr": control_runset.spread.iqr,
+            "n_runs": control_runset.n,
+        }
+
+    if record_dir is not None:
+        from .record import write_record
+
+        result.record_path = str(
+            write_record(
+                runset,
+                record_dir,
+                control=control_runset,
+                runner_description=runner.describe(),
+                on_exists=on_exists,
+            )
+        )
+
+    from .provenance import claims_from_result
+
+    result.claims = [c.to_dict() for c in claims_from_result(result, manifest)]
+
+    if result.record_path:
+        import json as _json
+
+        record_file = Path(result.record_path) / "record.json"
+        record = _json.loads(record_file.read_text(encoding="utf-8"))
+        record["claims"] = result.claims
+        record_file.write_text(
+            _json.dumps(record, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    return result
+
+
+def probe(
+    prompt: str,
+    runner: Runner,
+    *,
+    n: int = 1,
+    decoding: DecodingSpec | None = None,
+    vocabulary: set[str] | None = None,
+) -> Result:
+    """Run a bare prompt and show what came back.
+
+    For looking at the model rather than testing anything: checking the output
+    format, timing a backend, seeing whether a quantization produces sane gene
+    symbols. No manifest, no hypothesis, no score, and the result says plainly
+    that it is not citable.
+    """
+    from .loop import draw
+
+    screen = Screen.ad_hoc(
+        prompt,
+        decoding=decoding,
+        stopping=StoppingPolicy(block_size=n, max_runs=n),
+    )
+    runset = draw(runner, screen, count=n, vocabulary=vocabulary)
+    runset.outcome = "unscored"
+
+    return Result(
+        run_set_id=screen.id,
+        outcome="unscored",
+        verdict=verdict(runset),
+        spread=None,
+        n_runs=runset.n,
+        against_declared_hypothesis="undeclared",
+        reproducible=False,
+        parse_failures=runset.parse_failures,
+        per_run=_per_run(runset),
+        backend=describe_config(runner),
+        dialect=describe_dialect(screen.dialect),
+        warnings=_warnings(runset),
+    )
+
+
+def reproduce(
+    record_path: str | Path,
+    runner: Runner,
+    *,
+    vocabulary: set[str] | None = None,
+    record_dir: str | Path | None = None,
+    on_exists: str = "replay",
+) -> dict[str, Any]:
+    """Re-run the manifest inside an existing record and compare.
+
+    This is the point of pinning everything. Note that agreement is a tolerance
+    band, not equality: sampling at temperature 0.7, and differences in GPU,
+    dtype and kernel versions, mean two honest runs of the same manifest never
+    produce identical numbers.
+    """
+    record_path = Path(record_path)
+    manifest_path = (
+        record_path / "manifest.json" if record_path.is_dir() else record_path
+    )
+    manifest = Manifest.load(manifest_path)
+
+    control = None
+    if record_path.is_dir() and (record_path / "control-manifest.json").exists():
+        control = Manifest.load(record_path / "control-manifest.json")
+
+    fresh = evaluate(
+        manifest,
+        runner,
+        control=control,
+        vocabulary=vocabulary,
+        record_dir=record_dir,
+        on_exists=on_exists,
+    )
+
+    original: dict[str, Any] = {}
+    record_json = record_path / "record.json" if record_path.is_dir() else None
+    if record_json is not None and record_json.exists():
+        import json
+
+        original = json.loads(record_json.read_text(encoding="utf-8"))
+
+    dialect_drift: dict[str, Any] | None = None
+    recorded_dialect = (original.get("dialect") or {}) if original else {}
+    if recorded_dialect:
+        current = fresh.dialect
+        if recorded_dialect.get("id") != current.get("id"):
+            dialect_drift = {
+                "kind": "different_dialect",
+                "recorded": recorded_dialect.get("id"),
+                "current": current.get("id"),
+                "detail": (
+                    "the record was formatted by a different dialect; these "
+                    "are not the same experiment"
+                ),
+            }
+        elif recorded_dialect.get("spec_sha256") != current.get("spec_sha256"):
+            dialect_drift = {
+                "kind": "same_id_different_spec",
+                "id": current.get("id"),
+                "recorded_spec_sha256": recorded_dialect.get("spec_sha256"),
+                "current_spec_sha256": current.get("spec_sha256"),
+                "detail": (
+                    "the dialect implementation changed without a version "
+                    "bump, so the prompt or the parsing may differ"
+                ),
+            }
+
+    original_control = (original.get("control") or {}) if original else {}
+    if original_control and control is None:
+        control_note = (
+            "The record reports a control but does not carry its manifest, so "
+            "this replay ran the lead arm only and is not comparable to the "
+            "original as a whole. Re-run evaluate with --control to rebuild it."
+        )
+    elif not original_control:
+        control_note = (
+            "The original record had no control, so neither does this replay."
+        )
+    else:
+        control_note = (
+            "Both arms were replayed from the record's own manifests, so the "
+            "comparison matches the original."
+        )
+
+    original_spread = (original.get("spread") or {}) if original else {}
+    delta = None
+    if original_spread and fresh.spread is not None:
+        delta = abs(fresh.spread.median - original_spread.get("median", 0.0))
+
+    return {
+        "schema": "cellgemma-agent-lab/reproduction/1",
+        "manifest_sha256": manifest.sha256(),
+        "original_median": original_spread.get("median"),
+        "fresh_median": None if fresh.spread is None else fresh.spread.median,
+        "median_delta": delta,
+        "original_environment": (original.get("environment") or {}),
+        "fresh_environment": runner.describe(),
+        "dialect": fresh.dialect,
+        "recorded_dialect": recorded_dialect or None,
+        "dialect_drift": dialect_drift,
+        "comparable": dialect_drift is None
+        and not (original_control and control is None),
+        "replayed_record": str(record_path),
+        "replay_path": fresh.record_path,
+        "control_replayed": control is not None,
+        "control_note": control_note,
+        "original_control_median": original_control.get("median"),
+        "fresh_control_median": (fresh.control or {}).get("median"),
+        "note": (
+            "Agreement is a tolerance band, not equality. Sampling and hardware "
+            "differences move the last decimals even when nothing is wrong. With "
+            "a fixed seed base it is exact, and then this re-tests the plumbing, "
+            "not the instability: the same seeds cannot move the spread."
+        ),
+        "result": fresh.to_dict(),
+    }
+
+
+#: Measured on google/cellgemma-e4b in bfloat16: 1911 genes from 4096 tokens
+#: and 128 from 256, i.e. about 2.14 tokens per gene.
+GENES_PER_TOKEN = 1 / 2.14
+
+#: Measured on one NVIDIA L4 in bfloat16, flat across a 256-token and a
+#: 4096-token run. Only an order-of-magnitude guide on other hardware.
+TOKENS_PER_SECOND_L4 = 10.6
+
+
+def rendered_prompt(manifest: Manifest, *, wrap_turns: bool = True) -> dict[str, Any]:
+    """The exact bytes this manifest sends the model, and their hash.
+
+    For comparing a lead against its control: two manifests can differ in
+    fields the model never sees, so the prompt hash is what says whether the
+    control tests anything.
+    """
+    import hashlib
+
+    prompt = build_prompt(manifest, wrap_turns=wrap_turns)
+    return {
+        "schema": "cellgemma-agent-lab/prompt/1",
+        "run_set_id": manifest.run_set_id,
+        "manifest_sha256": manifest.sha256(),
+        "dialect": describe_dialect(dialect_for(manifest)),
+        "wrap_turns": wrap_turns,
+        "characters": len(prompt),
+        "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        "prompt": prompt,
+    }
+
+
+def validate(manifest: Manifest) -> dict[str, Any]:
+    """Check a manifest without spending any GPU time.
+
+    Worth calling first from an agent loop: it catches a missing refutation, a
+    perturbation with no structure or an empty preamble in milliseconds.
+    """
+    prompt = build_prompt(manifest)
+
+    expected_genes = int(manifest.decoding.max_new_tokens * GENES_PER_TOKEN)
+    top_k = manifest.stopping.top_k
+    advisories: list[str] = []
+    if expected_genes < 2 * top_k:
+        needed = int((2 * top_k) / GENES_PER_TOKEN) + 1
+        advisories.append(
+            f"decoding.max_new_tokens={manifest.decoding.max_new_tokens} yields "
+            f"about {expected_genes} genes, short of the {2 * top_k} that a "
+            f"top-{top_k} score reads. Raise it to about {needed}, or lower "
+            f"stopping.top_k. The model does not stop on its own, so this cap "
+            f"alone decides the list length."
+        )
+    if manifest.cell_context.synthetic or manifest.disease_signature.synthetic:
+        advisories.append(
+            "synthetic input(s): this manifest exercises the pipeline and "
+            "measures nothing."
+        )
+    if is_placeholder_preamble(manifest.preamble):
+        advisories.append(
+            "the preamble is the scaffold placeholder: the model will be "
+            "prompted in a format it never saw."
+        )
+
+    return {
+        "schema": "cellgemma-agent-lab/validation/1",
+        "ok": True,
+        "advisories": advisories,
+        "run_set_id": manifest.run_set_id,
+        "manifest_sha256": manifest.sha256(),
+        "hypothesis": manifest.hypothesis.statement,
+        "refutation": manifest.hypothesis.refutation,
+        "prompt_characters": len(prompt),
+        "source_genes": len(manifest.cell_context.source_genes),
+        "signature_genes": len(manifest.disease_signature.up)
+        + len(manifest.disease_signature.down),
+        "planned_runs": f"{manifest.stopping.block_size} at a time, "
+        f"up to {manifest.stopping.max_runs}",
+        "expected_genes_per_run": expected_genes,
+        "estimated_seconds_per_run": round(
+            manifest.decoding.max_new_tokens / TOKENS_PER_SECOND_L4, 1
+        ),
+    }
