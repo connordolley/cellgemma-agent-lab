@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 
 import pytest
 from dataclasses import replace
@@ -32,6 +34,28 @@ from cell_lab.runners.fake import FakeRunner
 UP = ("AAA", "BBB", "CCC", "DDD")
 DOWN = ("EEE", "FFF", "GGG", "HHH")
 FILLER = tuple(f"G{i:03d}" for i in range(200))
+
+SRC = str(Path(__file__).resolve().parents[1] / "src")
+
+
+def cli_env() -> dict[str, str]:
+    """A minimal environment for running the CLI in a subprocess.
+
+    Deliberately not the caller's environment, so a CELL_LAB_* or HF_TOKEN
+    variable on the test machine cannot change the result. Windows cannot
+    start Python without SYSTEMROOT, and UTF-8 is pinned so the JSON on stdout
+    decodes the same on every platform.
+    """
+    env = {
+        "PYTHONPATH": SRC,
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
+    }
+    for name in ("SYSTEMROOT", "SystemRoot", "WINDIR", "TEMP", "TMP"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    return env
 
 
 def make_manifest(**overrides) -> Manifest:

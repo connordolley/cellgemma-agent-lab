@@ -14,11 +14,8 @@ from cell_lab import Hypothesis, Perturbation, evaluate, probe
 from cell_lab.provenance import PREDICATES, result_sha256
 from cell_lab.schemas import ALL as SCHEMAS
 
-from test_core import DOWN, FILLER, UP, make_manifest
+from test_core import DOWN, FILLER, UP, cli_env, make_manifest
 from cell_lab.runners.fake import FakeRunner
-
-SRC = str(Path(__file__).resolve().parents[1] / "src")
-
 
 def reversing_runner(jitter: float = 0.05) -> FakeRunner:
     return FakeRunner(
@@ -162,7 +159,8 @@ def _run(*args: str) -> subprocess.CompletedProcess:
         [sys.executable, "-m", "cell_lab.cli", *args],
         capture_output=True,
         text=True,
-        env={"PYTHONPATH": SRC, "PATH": "/usr/bin:/bin"},
+        encoding="utf-8",
+        env=cli_env(),
     )
 
 

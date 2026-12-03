@@ -21,10 +21,7 @@ from cell_lab import (
 )
 from cell_lab.runners.fake import FakeRunner
 
-from test_core import DOWN, FILLER, UP, make_manifest
-
-SRC = str(Path(__file__).resolve().parents[1] / "src")
-
+from test_core import DOWN, FILLER, UP, cli_env, make_manifest
 
 def reversing_runner(jitter: float = 0.05) -> FakeRunner:
     return FakeRunner(
@@ -207,7 +204,8 @@ def _cli(*args: str) -> tuple[int, dict]:
         [sys.executable, "-m", "cell_lab.cli", *args],
         capture_output=True,
         text=True,
-        env={"PYTHONPATH": SRC, "PATH": "/usr/bin:/bin"},
+        encoding="utf-8",
+        env=cli_env(),
     )
     return proc.returncode, json.loads(proc.stdout)
 
