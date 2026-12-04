@@ -131,6 +131,13 @@
             "type": "boolean",
             "default": false
           },
+          "control_smiles": {
+            "type": "string",
+            "description": "SMILES of a second compound. Builds a control varying the perturbation rather than the cell context, which is what tests whether the model responds to the perturbation at all"
+          },
+          "control_perturbation": {
+            "type": "string"
+          },
           "smoke": {
             "type": "boolean",
             "default": false,
@@ -177,7 +184,7 @@
     },
     {
       "name": "evaluate_manifest",
-      "description": "Run a manifest in blocks until run-to-run overlap J settles, and return the outcome (consistent, inconsistent or exhausted), the consensus gene set, warnings and one typed claim. Read 'warnings' first. The stopping rule comes from the manifest, not from this call.",
+      "description": "Run a manifest in blocks until run-to-run overlap J is known to the precision the manifest asked for, and return the outcome (consistent, inconsistent or exhausted), the consensus gene set, the hypothesis checked part by part, warnings and one typed claim. With a control, read control.cross_overlap: if it matches each arm's own J, overlap is reading prompt stability. Read 'warnings' first. The stopping rule comes from the manifest, not this call.",
       "inputSchema": {
         "type": "object",
         "properties": {

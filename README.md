@@ -24,12 +24,24 @@ and after each one measures J, the mean pairwise Jaccard overlap of the runs'
 signed top-k genes. When J stops moving it stops, and reports whether the runs
 agreed.
 
-J has no free parameter beyond k. That matters because the obvious
-alternative, a reversal score against a disease signature, does: on real
-CellGemma output its weight exponent and ramp shape can flip its sign
+J carries no scoring parameter. That matters because the obvious alternative,
+a reversal score against a disease signature, does: on real CellGemma output
+its weight exponent and ramp shape can flip its sign
 ([scoring sensitivity](docs/scoring-sensitivity.md)). So the stopping rule,
 the outcome and the claim are built on overlap alone, and the reversal score
 is kept behind `--experimental-scoring`.
+
+J does have one parameter of its own, `top_k`, and it is not harmless: J
+rises with k and reaches 1.0 once k covers a run's whole emitted list,
+flipping the verdict on identical runs
+([overlap sensitivity](docs/overlap-sensitivity.md)). `top_k` and
+`overlap_min` are a coupled pair, both hashed, and every result carries them
+together.
+
+Sampling stops on precision, not on a difference between blocks: J is a mean
+over pairs, so a block-to-block change shrinks as runs accumulate whatever the
+model does. The loop stops when J's jackknife 95% confidence half-width
+reaches `stopping.overlap_precision`.
 
 Everything that changes the answer goes in a **manifest**: perturbation, cell
 context, model revision, quantization, decoding parameters, run count, and the
@@ -64,7 +76,7 @@ Each verb writes exactly one JSON object to stdout; progress goes to stderr.
 | `init` | Scaffold a valid manifest, and optionally smoke-test it |
 | `hash` | sha256 of a file, for a manifest's `sha256` field |
 | `validate` | Check a manifest and print its hash before spending GPU time |
-| `evaluate` | Run it until overlap settles, record it (`--experimental-scoring` adds R) |
+| `evaluate` | Run it until J is precise enough, record it (`--experimental-scoring` adds R) |
 | `probe` | Send a raw prompt and show what came back |
 | `prompt` | Print the prompt a manifest renders, and its hash |
 | `reproduce` | Re-run an existing record and compare against it |
@@ -81,14 +93,34 @@ expected and how to fix it, so a caller can patch one field and retry:
  "got": "", "fix": "Name the outcome that would count against the hypothesis, ..."}
 ```
 
-**Result.** `outcome` is `consistent` (J settled at or above
-`stopping.overlap_min`), `inconsistent` (J settled below it) or `exhausted`
-(J was still moving when the run cap was reached). Alongside it, under
-`agreement`: J, J after each block, the consensus gene set G (signed genes in
-the top k of a majority of runs) and the rule that judged them. With a
-control, the control's J and G and their overlap with the lead's G. **Read
-`warnings` first**: it carries unparsed runs, disagreement, outputs that hit
-the token cap, and anything else that argues against the headline.
+**Result.** `outcome` is `consistent` (J reached the asked-for precision at or
+above `stopping.overlap_min`), `inconsistent` (it reached that precision
+below it) or `exhausted` (J was not that precise when the run cap was
+reached). Alongside it, under `agreement`: J, its confidence interval and
+half-width, J after each block, whether the interval straddles `overlap_min`,
+the consensus gene set G (signed genes in the top k of a majority of runs)
+and the rule that judged them. **Read `warnings` first**: it carries unparsed
+runs, disagreement, a `top_k` too close to the run length, an interval that
+straddles the threshold, and anything else that argues against the headline.
+
+**The declaration is checked, by default.** A hypothesis can declare
+`min_overlap` (a J you predict) and `predicted_genes` (signed genes such as
+`+IL6` you predict will be in the consensus set). Both are read from the
+model's own output, so `hypothesis_check` evaluates them part by part on
+every run, and `against_declared_hypothesis` is a real verdict rather than a
+promise deferred to an optional score. A part whose prediction falls inside
+J's own confidence half-width is reported as too close to call rather than
+passed. A manifest that declares only a reversal-score threshold is flagged
+by `validate`, because nothing would check it on a default run.
+
+**Is the model responding to the input at all?** With a control,
+`control.cross_overlap` is the mean overlap of every lead run against every
+control run, and `control.varies` lists the manifest paths that actually
+differ. If two arms differ in the perturbation yet overlap each other as much
+as either overlaps itself (`arms_indistinguishable`), J is measuring prompt
+stability, not a response to the drug — and the result says so in `warnings`.
+This needs no ground truth, no labels and no external data, only a second
+manifest: `cLab init --control-smiles '<other compound>'` builds one.
 
 **Claims.** Each evaluation emits exactly one typed claim: model M, revision
 R, predicts gene set G for perturbation P in context C, with run-to-run
@@ -220,13 +252,14 @@ from cell_lab.runners.factory import build_runner
 
 manifest = Manifest.load("manifest.json")
 result = evaluate(manifest, build_runner(manifest), record_dir="records/")
-print(result.outcome, result.agreement.overlap, result.agreement.gene_set.id)
+print(result.outcome, result.agreement.overlap, result.agreement.half_width)
+print(result.agreement.gene_set.id, result.against_declared_hypothesis)
 print(result.warnings)
 ```
 
 ## Status
 
-174 tests passing. The prompt wrapper and parser are tested against one real
+192 tests passing. The prompt wrapper and parser are tested against one real
 `google/cellgemma-e4b` response from an L4, committed at
 `tests/fixtures/cellgemma_e4b_real_output.json`. It confirmed the `<|turn>`
 wrapper, the `+GENE`/`-GENE` format, hyphenated symbols like `MT-CO1`, and
@@ -235,13 +268,24 @@ than stopping, at about 10.6 tokens/s in bfloat16, so `max_new_tokens` is the
 dominant cost knob.
 
 Not yet measured: no full screen has been run against the real model, so the
-stopping thresholds (`overlap_tolerance` 0.05, `overlap_min` 0.40, `top_k`
-100) are placeholders to measure on your own hardware before trusting.
+stopping thresholds (`overlap_precision` 0.05, `overlap_min` 0.40, `top_k`
+100) are placeholders to measure on your own hardware before trusting. Only
+one real response is committed, and J is a between-run quantity, so real
+run-to-run overlap at any k is unmeasured; the `top_k` sweep in
+[overlap sensitivity](docs/overlap-sensitivity.md) is run on reorderings of
+that one response and shows the shape, not the value.
 
 The reversal score is sensitive to its own parameters: on the real fixture,
 the weight exponent and ramp shape in the manifest's `scoring` block can flip
 the sign of R. That finding is why R is experimental and opt-in. Numbers and
 method are in [docs/scoring-sensitivity.md](docs/scoring-sensitivity.md).
+
+J has its own version of the same problem, measured in
+[docs/overlap-sensitivity.md](docs/overlap-sensitivity.md): the verdict at
+`overlap_min` 0.40 flips between `top_k` 25 and 100 on identical runs, and at
+k greater than or equal to a run's length J is 1.0 whatever the ranking. The
+thresholds are hashed and reported together, which makes the choice
+reproducible, not justified.
 
 ## Disclaimer
 

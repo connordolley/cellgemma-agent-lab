@@ -146,9 +146,24 @@ def cmd_init(args: argparse.Namespace) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = manifest.save(out_dir / "manifest.json")
     out["manifest"] = str(manifest_path)
-    if args.with_control:
-        control = control_for(manifest)
+    if args.with_control or args.control_smiles or args.control_perturbation:
+        control = control_for(
+            manifest,
+            vary="perturbation"
+            if (args.control_smiles or args.control_genes)
+            else "cell_context",
+            perturbation=args.control_perturbation,
+            smiles=args.control_smiles,
+            genes=tuple(args.control_genes or ()),
+        )
         out["control"] = str(control.save(out_dir / "control.json"))
+        out["control_varies"] = [
+            d
+            for d in __import__(
+                "cell_lab.manifest", fromlist=["differences"]
+            ).differences(manifest, control)
+            if not d.startswith(("lead.", "notes", "hypothesis."))
+        ]
 
     if args.smoke_test:
         runner = build_runner(manifest, backend=args.backend or "fake")
@@ -356,6 +371,26 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--backend", default="", choices=sorted(ALL_BACKENDS) + [""])
     p.add_argument("--out-dir", type=Path, default=Path("."))
     p.add_argument("--with-control", action="store_true")
+    p.add_argument(
+        "--control-perturbation",
+        default="",
+        help="name of a second perturbation to run as the control arm",
+    )
+    p.add_argument(
+        "--control-smiles",
+        default="",
+        help=(
+            "SMILES of a second compound for the control arm. Builds a "
+            "control that varies the perturbation instead of the cell "
+            "context, which is what tests whether the model responds to the "
+            "drug at all rather than reproducing the prompt"
+        ),
+    )
+    p.add_argument(
+        "--control-genes",
+        nargs="*",
+        help="genes for a crispr or cytokine control arm",
+    )
     p.add_argument("--record-dir", type=Path, default=None)
     p.add_argument(
         "--smoke-test",

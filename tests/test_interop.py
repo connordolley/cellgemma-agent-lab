@@ -155,6 +155,12 @@ def test_a_real_result_satisfies_the_required_fields_of_its_schema():
     assert payload["outcome"] in SCHEMAS["result"]["properties"]["outcome"]["enum"]
 
 
+def test_the_result_carries_the_declaration_check_for_a_consumer():
+    result = evaluate(make_manifest(), reversing_runner()).to_dict()
+    assert "hypothesis_check" in result
+    assert result["hypothesis_check"]["verdict"] == result["against_declared_hypothesis"]
+
+
 def test_a_real_claim_satisfies_the_required_fields_of_its_schema():
     claim = evaluate(make_manifest(), reversing_runner()).claims[0]
     for field in SCHEMAS["claim"]["required"]:
@@ -192,7 +198,7 @@ def test_progress_jsonl_is_parseable_and_never_touches_stdout(tmp_path):
     assert {e["event"] for e in events} >= {"started", "block", "finished"}
     assert all(e["schema"] == "cellgemma-agent-lab/progress/1" for e in events)
 
-    assert json.loads(proc.stdout)["schema"] == "cellgemma-agent-lab/result/2"
+    assert json.loads(proc.stdout)["schema"] == "cellgemma-agent-lab/result/3"
     blocks = [e for e in events if e["event"] == "block"]
     assert all("overlap" in e for e in blocks)
 

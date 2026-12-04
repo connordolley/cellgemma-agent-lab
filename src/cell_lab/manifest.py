@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "cellgemma-agent-lab/manifest/7"
+SCHEMA_VERSION = "cellgemma-agent-lab/manifest/8"
 
 #: Perturbation kinds the prompt builder knows how to describe.
 KINDS = ("small_molecule", "crispr", "cytokine")
@@ -22,6 +22,9 @@ DIRECTIONS = ("reversal", "none", "agreement")
 
 #: How emission position stands in for magnitude when the model gives none.
 RAMPS = ("linear", "exponential")
+
+#: Whether every predicted gene must appear in the consensus set, or any one.
+GENE_MODES = ("all", "any")
 
 
 class ManifestError(ValueError):
@@ -84,15 +87,36 @@ class Lead:
 class Hypothesis:
     """What is being tested, and what would count as a refutation.
 
-    Both fields are mandatory. A manifest without a stated threshold produces a
-    record that cannot be read as anything but a search for a good-looking
-    number, so the constructor refuses it.
+    ``statement`` and ``refutation`` are mandatory. A manifest without a stated
+    threshold produces a record that cannot be read as anything but a search
+    for a good-looking number, so the constructor refuses it.
+
+    A declaration is only worth hashing if something checks it. Two kinds can
+    be declared here:
+
+    - **Agreement-shaped**, judged on the default path: ``min_overlap``
+      predicts J will reach a value, and ``predicted_genes`` predicts signed
+      genes such as ``+IL6`` will be in the consensus set. Both are read from
+      the model's own output, so they are checked on every evaluation.
+    - **Score-shaped**, ``expected_direction`` with ``threshold``, stated in
+      terms of the reversal score. R is experimental and off by default
+      (docs/scoring-sensitivity.md), so this is judged only when experimental
+      scoring is requested.
+
+    Declaring neither leaves nothing to check. ``validate`` says so, and the
+    result reports ``undecided`` rather than implying a verdict.
     """
 
     statement: str
     refutation: str
     expected_direction: str = "reversal"
     threshold: float = 0.0
+    #: Predict J will be at least this. None declares nothing about J.
+    min_overlap: float | None = None
+    #: Signed tokens predicted to be in the consensus set, e.g. ("+IL6", "-COL1A1").
+    predicted_genes: tuple[str, ...] = ()
+    #: Whether all of ``predicted_genes`` must appear, or any one of them.
+    predicted_genes_mode: str = "all"
 
     def __post_init__(self) -> None:
         if not self.statement.strip():
@@ -112,7 +136,7 @@ class Hypothesis:
                 got=self.refutation,
                 fix=(
                     "Name the outcome that would count against the hypothesis, "
-                    "e.g. 'median reversal score does not clear the control band'."
+                    "e.g. 'run-to-run overlap settles below 0.5'."
                 ),
             )
         if self.expected_direction not in DIRECTIONS:
@@ -123,6 +147,40 @@ class Hypothesis:
                 got=self.expected_direction,
                 fix="Use 'reversal' to predict the drug opposes the signature.",
             )
+        if self.min_overlap is not None and not 0.0 <= self.min_overlap <= 1.0:
+            raise ManifestError(
+                "hypothesis.min_overlap must be in [0, 1]",
+                path="hypothesis.min_overlap",
+                expected="the run-to-run overlap J you predict will be reached",
+                got=self.min_overlap,
+                fix="Predict a value J can take, e.g. 0.5, or leave it unset.",
+            )
+        if self.predicted_genes_mode not in GENE_MODES:
+            raise ManifestError(
+                f"unknown predicted_genes_mode {self.predicted_genes_mode!r}",
+                path="hypothesis.predicted_genes_mode",
+                expected=f"one of: {', '.join(GENE_MODES)}",
+                got=self.predicted_genes_mode,
+            )
+        for token in self.predicted_genes:
+            if token[:1] not in {"+", "-"} or not token[1:].strip():
+                raise ManifestError(
+                    f"hypothesis.predicted_genes holds {token!r}, which is not "
+                    "a signed gene token",
+                    path="hypothesis.predicted_genes",
+                    expected="tokens like '+IL6' or '-COL1A1': a sign then a symbol",
+                    got=token,
+                    fix=(
+                        "Prefix each symbol with + for predicted up or - for "
+                        "predicted down. A gene with no direction is not a "
+                        "prediction the consensus set can refute."
+                    ),
+                )
+
+    @property
+    def is_agreement_shaped(self) -> bool:
+        """Whether anything here can be judged without experimental scoring."""
+        return self.min_overlap is not None or bool(self.predicted_genes)
 
 
 @dataclass(frozen=True)
@@ -280,18 +338,25 @@ class StoppingPolicy:
     Declare it, hash it with everything else, and the service obeys it.
 
     The rule reads only J, the mean pairwise Jaccard overlap of the runs'
-    signed top-``top_k`` genes. Sampling stops once J moves by no more than
-    ``overlap_tolerance`` between consecutive blocks, after at least
-    ``min_blocks_before_stopping`` blocks. The settled J is then called
+    signed top-``top_k`` genes. Sampling stops once J is known to within
+    ``overlap_precision`` (a jackknife 95% confidence half-width), after at
+    least ``min_blocks_before_stopping`` blocks. The settled J is then called
     consistent at or above ``overlap_min`` and inconsistent below it. If J is
-    still moving at ``max_runs`` the outcome is exhausted. Nothing here
-    depends on the reversal score or its parameters.
+    not yet that precise at ``max_runs`` the outcome is exhausted. Nothing
+    here depends on the reversal score or its parameters.
+
+    ``top_k`` is not a free choice. J rises with k and reaches 1.0 once k
+    covers a run's whole emitted list, so ``overlap_min`` is only meaningful
+    alongside the k it was set for, and both are only meaningful if runs emit
+    comfortably more than k genes. ``validate`` checks that against
+    ``decoding.max_new_tokens``; see docs/overlap-sensitivity.md.
     """
 
     block_size: int = 4
     max_runs: int = 16
     min_blocks_before_stopping: int = 2
-    overlap_tolerance: float = 0.05
+    #: Target jackknife 95% confidence half-width for J.
+    overlap_precision: float = 0.05
     overlap_min: float = 0.40
     top_k: int = 100
 
@@ -317,13 +382,15 @@ class StoppingPolicy:
                 expected="an integer of 1 or more",
                 got=self.min_blocks_before_stopping,
             )
-        if not 0.0 <= self.overlap_tolerance < 1.0:
+        if not 0.0 < self.overlap_precision < 1.0:
             raise ManifestError(
-                "stopping.overlap_tolerance must be in [0, 1)",
-                path="stopping.overlap_tolerance",
-                expected="how far J may move between blocks and count as "
-                "settled, e.g. 0.05",
-                got=self.overlap_tolerance,
+                "stopping.overlap_precision must be in (0, 1)",
+                path="stopping.overlap_precision",
+                expected="how precisely J must be known before stopping, as a "
+                "confidence half-width, e.g. 0.05",
+                got=self.overlap_precision,
+                fix="A half-width of 0 is never reached; use a small positive "
+                "number such as 0.05.",
             )
         if not 0.0 <= self.overlap_min <= 1.0:
             raise ManifestError(
@@ -418,6 +485,24 @@ class RunnerSpec:
     library_versions: dict[str, str] = field(default_factory=dict)
 
 
+def differences(a: Manifest, b: Manifest) -> list[str]:
+    """Dotted paths where two manifests differ.
+
+    Used to say what a control arm actually varied, rather than trusting that
+    it varied the thing its author meant to.
+    """
+
+    def walk(x: Any, y: Any, path: str) -> list[str]:
+        if isinstance(x, dict) and isinstance(y, dict):
+            out: list[str] = []
+            for key in sorted(set(x) | set(y)):
+                out += walk(x.get(key), y.get(key), f"{path}.{key}" if path else key)
+            return out
+        return [] if x == y else [path]
+
+    return walk(a.to_dict(), b.to_dict(), "")
+
+
 @dataclass(frozen=True)
 class Manifest:
     lead: Lead
@@ -507,9 +592,14 @@ class Manifest:
                 "down": tup(data["disease_signature"].get("down")),
             }
         )
+        hypothesis_fields = dict(data["hypothesis"])
+        hypothesis_fields["predicted_genes"] = tup(
+            hypothesis_fields.get("predicted_genes")
+        )
+
         return cls(
             lead=lead,
-            hypothesis=Hypothesis(**data["hypothesis"]),
+            hypothesis=Hypothesis(**hypothesis_fields),
             perturbation=perturbation,
             cell_context=context,
             disease_signature=signature,

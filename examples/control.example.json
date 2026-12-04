@@ -1086,6 +1086,9 @@
   },
   "hypothesis": {
     "expected_direction": "none",
+    "min_overlap": 0.5,
+    "predicted_genes": [],
+    "predicted_genes_mode": "all",
     "refutation": "Median reversal score clears zero by more than the run spread.",
     "statement": "An unrelated approved drug does nothing in this context.",
     "threshold": 0.2
@@ -1120,7 +1123,7 @@
     "library_versions": {},
     "quantization": "q4_k_m"
   },
-  "schema": "cellgemma-agent-lab/manifest/7",
+  "schema": "cellgemma-agent-lab/manifest/8",
   "scoring": {
     "half_life": 0.0,
     "ramp": "linear",
@@ -1131,7 +1134,7 @@
     "max_runs": 16,
     "min_blocks_before_stopping": 2,
     "overlap_min": 0.4,
-    "overlap_tolerance": 0.05,
+    "overlap_precision": 0.05,
     "top_k": 100
   }
 }

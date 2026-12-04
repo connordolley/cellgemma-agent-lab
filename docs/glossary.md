@@ -52,8 +52,17 @@ its file hash.
 **Run-to-run overlap (J).** The mean pairwise Jaccard overlap of the runs'
 signed top-k genes, where `+GENE` and `-GENE` count as different, so a gene
 called up in one run and down in another is a disagreement. It reads only the
-model's own output and has no parameter except k, which is why the stopping
-rule and the outcome are built on it.
+model's own output and carries no scoring parameter, which is why the stopping
+rule and the outcome are built on it. Its one parameter, `top_k`, is coupled
+to `overlap_min`: J rises with k and is 1.0 once k covers a run's whole
+emitted list, so a threshold without its k means nothing; see
+[overlap sensitivity](overlap-sensitivity.md).
+
+**Cross-arm overlap.** The mean overlap of every lead run against every
+control run. Compared with each arm's own J it answers, with no ground truth,
+whether the model responded to what the control varied: two arms that differ
+in the perturbation and overlap each other as much as themselves show that J
+is measuring prompt stability.
 
 **Consensus gene set (G).** The signed genes in the top k of a strict majority
 of runs, ordered by mean position. Its id, `GENESET:` plus the first 16
@@ -78,19 +87,22 @@ between the two consensus sets. A control whose prompt matches the lead's is ref
 because it would agree perfectly while testing nothing.
 
 **Stopping rule.** How many runs to draw, in what block size, and when to
-stop: once J moves by no more than `overlap_tolerance` between consecutive
-blocks, after at least `min_blocks_before_stopping` blocks. It lives in the
-manifest so that the rule is fixed before any run happens, rather than being
-moved until the answer looks better.
+stop: once J's jackknife 95% confidence half-width reaches
+`overlap_precision`, after at least `min_blocks_before_stopping` blocks. It
+reads precision rather than the change between blocks, because that change
+shrinks as runs accumulate whatever the model does. It lives in the manifest
+so the rule is fixed before any run happens, rather than being moved until
+the answer looks better.
 
-**Agreement.** J, J after each block, and G, across every run of a screen.
-The agreement is the result; a single run of a model sampled at temperature
-is not.
+**Agreement.** J, its confidence interval, J after each block, and G, across
+every run of a screen. The agreement is the result; a single run of a model
+sampled at temperature is not.
 
-**Outcome.** How the stopping rule ended: `consistent` (J settled at or above
-`overlap_min`), `inconsistent` (J settled below it), or `exhausted` (J was
-still moving when the budget ran out). `inconsistent` is a fact about the
-model in that context, not a failed run.
+**Outcome.** How the stopping rule ended: `consistent` (J reached the
+asked-for precision at or above `overlap_min`), `inconsistent` (it reached
+that precision below it), or `exhausted` (J was not that precise when the
+budget ran out). `inconsistent` is a fact about the model in that context,
+not a failed run.
 
 **Spread.** *Experimental.* The median, interquartile range, high and low of
 R across the runs, reported only under experimental scoring.
@@ -105,6 +117,13 @@ comparing. The seed base is in the manifest, so on the same hardware a replay
 agrees exactly, which tests the harness rather than re-testing the agreement;
 to test an inconsistent result you change `seed_base`, and that changes the run set
 id.
+
+**Declaration.** What the manifest predicted before the model ran. An
+agreement-shaped declaration (`hypothesis.min_overlap`,
+`hypothesis.predicted_genes`) is read from the model's own output and so is
+checked on every run; a reversal-score threshold is checked only under
+experimental scoring. `hypothesis_check` reports each part with what was
+predicted, what was observed and whether it held.
 
 **Claim.** The typed, single-sentence statement a result emits for a provenance
 graph: model M, revision R, predicts gene set G for perturbation P in context

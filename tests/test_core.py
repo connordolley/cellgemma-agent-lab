@@ -30,6 +30,7 @@ from cell_lab import (
     write_record,
 )
 from cell_lab.agreement import GeneSet, consensus, mean_pairwise_overlap, measure
+from cell_lab.loop import judge
 from cell_lab.runners.fake import FakeRunner
 
 UP = ("AAA", "BBB", "CCC", "DDD")
@@ -208,7 +209,7 @@ def test_experimental_spread_reports_width():
 def test_identical_runs_overlap_completely_and_agree_on_their_genes():
     pred = parse_prediction(" ".join(["+AAA", "-BBB", "+CCC"]))
     agreement = measure(
-        [pred] * 4, top_k=100, overlap_min=0.4, overlap_tolerance=0.05
+        [pred] * 4, top_k=100, overlap_min=0.4, overlap_precision=0.05
     )
     assert agreement.overlap == pytest.approx(1.0)
     assert agreement.gene_set.up == ("AAA", "CCC")
@@ -258,16 +259,67 @@ def flat_runner() -> FakeRunner:
     return FakeRunner(filler=FILLER, jitter=0.05, length=48)
 
 
-def test_loop_stops_once_overlap_settles_and_calls_agreeing_runs_consistent():
+def test_loop_stops_once_overlap_is_precise_and_calls_agreeing_runs_consistent():
     runset = run_until_settled(reversing_runner(), make_manifest())
     policy = make_manifest().stopping
-    history = runset.agreement.overlap_by_block
+    agreement = runset.agreement
 
     assert runset.outcome == "consistent"
     assert runset.n < policy.max_runs
-    assert len(history) >= 2
-    assert abs(history[-1] - history[-2]) <= policy.overlap_tolerance
-    assert runset.agreement.overlap >= policy.overlap_min
+    assert agreement.half_width <= policy.overlap_precision
+    assert agreement.overlap >= policy.overlap_min
+    assert agreement.settled is True
+
+
+def test_stopping_reads_precision_not_the_change_between_blocks():
+    """A block-to-block delta shrinks with n whatever the model does.
+
+    Two consecutive J values can sit within any tolerance while J is still
+    poorly determined, so the rule reads the confidence half-width instead.
+    """
+    from cell_lab.agreement import jackknife_half_width, mean_pairwise_overlap
+
+    runs = [
+        p
+        for p in run_until_settled(
+            reversing_runner(jitter=4.0),
+            make_manifest(stopping=StoppingPolicy(block_size=16, max_runs=16)),
+        ).predictions
+    ]
+    halves = (runs[: len(runs) // 2], runs)
+    deltas = abs(
+        mean_pairwise_overlap(halves[0], k=100)
+        - mean_pairwise_overlap(halves[1], k=100)
+    )
+    assert deltas < 0.05  # the delta rule would have fired here
+    assert jackknife_half_width(halves[0], k=100) is not None
+
+
+def test_half_width_shrinks_as_runs_accumulate():
+    from cell_lab.agreement import jackknife_half_width
+
+    runset = run_until_settled(
+        reversing_runner(jitter=1.0),
+        make_manifest(stopping=StoppingPolicy(block_size=16, max_runs=16)),
+    )
+    few = jackknife_half_width(runset.predictions[:4], k=100)
+    many = jackknife_half_width(runset.predictions, k=100)
+    assert many < few
+
+
+def test_a_j_interval_that_straddles_the_threshold_is_reported():
+    runs = run_until_settled(
+        reversing_runner(jitter=1.0),
+        make_manifest(stopping=StoppingPolicy(block_size=4, max_runs=4)),
+    )
+    agreement = measure(
+        runs.predictions,
+        top_k=100,
+        overlap_min=runs.agreement.overlap,
+        overlap_precision=0.05,
+    )
+    assert agreement.consistent_is_certain is False
+    assert agreement.to_dict()["straddles_overlap_min"] is True
 
 
 def test_loop_calls_disagreeing_runs_inconsistent_rather_than_sampling_more():
@@ -276,13 +328,14 @@ def test_loop_calls_disagreeing_runs_inconsistent_rather_than_sampling_more():
     assert runset.n < make_manifest().stopping.max_runs
 
 
-def test_loop_reports_exhausted_when_overlap_never_settles():
+def test_loop_reports_exhausted_when_overlap_never_gets_precise_enough():
     manifest = make_manifest(
-        stopping=StoppingPolicy(block_size=2, max_runs=8, overlap_tolerance=0.0)
+        stopping=StoppingPolicy(block_size=2, max_runs=8, overlap_precision=0.001)
     )
     runset = run_until_settled(reversing_runner(jitter=4.0), manifest)
     assert runset.outcome == "exhausted"
     assert runset.n == 8
+    assert runset.agreement.settled is False
 
 
 def test_no_scoring_parameter_can_move_the_stopping_rule():
@@ -298,6 +351,117 @@ def test_no_scoring_parameter_can_move_the_stopping_rule():
         runset = run_until_settled(reversing_runner(), make_manifest(scoring=scoring))
         outcomes.add((runset.outcome, runset.n, runset.agreement.overlap_by_block))
     assert len(outcomes) == 1
+
+
+def test_j_rises_with_k_and_saturates_at_the_whole_list():
+    """top_k is not a harmless knob: at k >= a run's length J is 1.0.
+
+    The same runs are called inconsistent at a small k and consistent at a
+    large one, which is why top_k and overlap_min are a coupled pair.
+    """
+    runs = run_until_settled(
+        reversing_runner(jitter=4.0),
+        make_manifest(stopping=StoppingPolicy(block_size=8, max_runs=8)),
+    ).predictions
+    series = [mean_pairwise_overlap(runs, k=k) for k in (10, 25, 50, 100)]
+    assert series == sorted(series)
+
+    length = min(len(p) for p in runs)
+    assert mean_pairwise_overlap(runs, k=length) > series[0]
+    identical = [runs[0], runs[0]]
+    assert mean_pairwise_overlap(identical, k=len(runs[0])) == pytest.approx(1.0)
+
+
+def test_a_declared_overlap_is_judged_without_experimental_scoring():
+    declared = make_manifest(
+        hypothesis=Hypothesis(
+            statement="the model gives a repeatable answer here",
+            refutation="run-to-run overlap settles below 0.5",
+            min_overlap=0.5,
+        )
+    )
+    runset = run_until_settled(reversing_runner(), declared)
+    report = judge(runset)
+
+    assert runset.spread is None
+    assert report["verdict"] == "supported"
+    assert report["parts"][0]["part"] == "min_overlap"
+    assert report["parts"][0]["held"] is True
+
+
+def test_a_declared_overlap_that_is_missed_refutes_on_the_default_path():
+    declared = make_manifest(
+        hypothesis=Hypothesis(
+            statement="the model gives a repeatable answer here",
+            refutation="run-to-run overlap settles below 0.9",
+            min_overlap=0.9,
+        )
+    )
+    runset = run_until_settled(reversing_runner(jitter=4.0), declared)
+    assert judge(runset)["verdict"] == "refuted"
+
+
+def test_a_predicted_gene_is_checked_against_the_consensus_set():
+    runset = run_until_settled(reversing_runner(), make_manifest())
+    present = f"+{runset.agreement.gene_set.up[0]}"
+
+    hit = make_manifest(
+        hypothesis=Hypothesis(
+            statement="the model puts this gene up",
+            refutation="it does not appear in the consensus set",
+            predicted_genes=(present,),
+        )
+    )
+    miss = make_manifest(
+        hypothesis=Hypothesis(
+            statement="the model puts an absent gene up",
+            refutation="it does not appear in the consensus set",
+            predicted_genes=("+NOTAGENE",),
+        )
+    )
+    assert declared_outcome(run_until_settled(reversing_runner(), hit)) == "supported"
+    assert declared_outcome(run_until_settled(reversing_runner(), miss)) == "refuted"
+
+
+def test_a_sign_flip_refutes_a_predicted_gene():
+    runset = run_until_settled(reversing_runner(), make_manifest())
+    up_gene = runset.agreement.gene_set.up[0]
+    flipped = make_manifest(
+        hypothesis=Hypothesis(
+            statement="the model puts this gene down",
+            refutation="it is up, or absent",
+            predicted_genes=(f"-{up_gene}",),
+        )
+    )
+    assert declared_outcome(run_until_settled(reversing_runner(), flipped)) == "refuted"
+
+
+def test_a_j_prediction_inside_its_own_error_bar_is_too_close_to_call():
+    runset = run_until_settled(reversing_runner(), make_manifest())
+    borderline = make_manifest(
+        hypothesis=Hypothesis(
+            statement="J reaches exactly what it reached",
+            refutation="it does not",
+            min_overlap=round(runset.agreement.overlap, 6),
+        )
+    )
+    report = judge(run_until_settled(reversing_runner(), borderline))
+    assert report["parts"][0]["held"] is None
+    assert "too close to call" in report["parts"][0]["why"]
+    assert report["verdict"] == "undecided"
+
+
+def test_a_hypothesis_declaring_nothing_checkable_says_so():
+    bare = make_manifest(
+        hypothesis=Hypothesis(
+            statement="metformin reverses it",
+            refutation="the score does not clear the threshold",
+            threshold=0.2,
+        )
+    )
+    report = judge(run_until_settled(reversing_runner(), bare))
+    assert report["verdict"] == "undecided"
+    assert "declares nothing that can be checked" in report["why"]
 
 
 def test_a_screen_with_no_signature_still_settles():

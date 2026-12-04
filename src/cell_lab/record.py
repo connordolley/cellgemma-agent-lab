@@ -12,8 +12,10 @@ import platform
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .agreement import cross_overlap
 from .dialects import describe as describe_dialect
-from .loop import RunSet, declared_outcome, verdict
+from .manifest import differences
+from .loop import RunSet, judge, verdict
 from .score import reversal_score
 
 #: What to do when a record for this manifest hash is already on disk.
@@ -131,7 +133,7 @@ def write_record(
     spread = runset.spread
     agreement = runset.agreement
     summary = {
-        "schema": "cellgemma-agent-lab/record/3",
+        "schema": "cellgemma-agent-lab/record/4",
         "replay_of": replay_of,
         "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "manifest_sha256": manifest.sha256() if manifest is not None else None,
@@ -145,10 +147,15 @@ def write_record(
             "refutation": manifest.hypothesis.refutation,
             "expected_direction": manifest.hypothesis.expected_direction,
             "threshold": manifest.hypothesis.threshold,
+            "min_overlap": manifest.hypothesis.min_overlap,
+            "predicted_genes": list(manifest.hypothesis.predicted_genes),
+            "predicted_genes_mode": manifest.hypothesis.predicted_genes_mode,
+            "checkable_by_default": manifest.hypothesis.is_agreement_shaped,
             "declared_before_running": True,
         },
         "outcome": runset.outcome,
-        "against_declared_hypothesis": declared_outcome(runset),
+        "against_declared_hypothesis": judge(runset)["verdict"],
+        "hypothesis_check": judge(runset),
         "agreement": None if agreement is None else agreement.to_dict(),
         "experimental_scoring": None if spread is None else spread.to_dict(),
         "control": None
@@ -159,6 +166,16 @@ def write_record(
             "overlap": None
             if control.agreement is None
             else control.agreement.overlap,
+            "cross_overlap": None
+            if not control.predictions or not runset.predictions
+            else cross_overlap(
+                runset.predictions,
+                control.predictions,
+                k=screen.stopping.top_k,
+            ),
+            "varies": []
+            if manifest is None or control.manifest is None
+            else differences(manifest, control.manifest),
             "gene_set": None
             if control.agreement is None
             else control.agreement.gene_set.to_dict(),
@@ -193,6 +210,7 @@ def write_record(
 
 def _readme(summary: dict) -> str:
     agreement = summary["agreement"] or {}
+    check = summary.get("hypothesis_check") or {}
     gene_set = agreement.get("gene_set") or {}
     spread = summary["experimental_scoring"]
     scoring_rows = (
@@ -226,7 +244,8 @@ def _readme(summary: dict) -> str:
             f"**Result.** {summary['verdict']}",
             "",
             f"Against the declared hypothesis: "
-            f"**{summary['against_declared_hypothesis']}**.",
+            f"**{summary['against_declared_hypothesis']}**."
+            + (f" {check['why']}" if check.get("why") else ""),
             "",
             (
                 f"Manifest sha256 `{summary['manifest_sha256']}`. "
@@ -240,8 +259,15 @@ def _readme(summary: dict) -> str:
             "| --- | --- |",
             f"| Outcome | {summary['outcome']} |",
             f"| Runs | {agreement.get('n', 0)} |",
-            f"| Run-to-run overlap J | "
-            f"{agreement.get('overlap', float('nan')):.2f} |",
+            f"| Run-to-run overlap J (top_k "
+            f"{(agreement.get('judged_by') or {}).get('top_k', '?')}) | "
+            f"{agreement.get('overlap', float('nan')):.2f}"
+            + (
+                ""
+                if agreement.get("half_width") is None
+                else f" +/-{agreement['half_width']:.3f}"
+            )
+            + " |",
             f"| Consensus gene set | {len(gene_set.get('up', ()))} up, "
             f"{len(gene_set.get('down', ()))} down |",
             *scoring_rows,

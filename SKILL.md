@@ -26,11 +26,21 @@ testing the plumbing and nothing else.
 
 ## Running a screen
 
-1. **Write the hypothesis and the refutation first.** `hypothesis.refutation`
-   must name the result that would count against you. A manifest with an empty
-   one is rejected. This is not a formality: the stopping rule and its
-   thresholds are hashed into the manifest, so they cannot be moved after you
-   have seen the numbers.
+1. **Write the hypothesis and the refutation first, and declare something
+   checkable.** `hypothesis.refutation` must name the result that would count
+   against you; an empty one is rejected. Declare at least one
+   agreement-shaped prediction, because those are judged on the default path:
+
+   - `hypothesis.min_overlap`: the run-to-run overlap J you predict, e.g. 0.5.
+   - `hypothesis.predicted_genes`: signed genes you predict will be in the
+     consensus set, e.g. `["+IL6", "-COL1A1"]`. Unsigned symbols are rejected,
+     because a gene with no direction is not refutable.
+
+   `expected_direction` and `threshold` are stated in terms of the reversal
+   score, which is experimental and off by default, so a manifest declaring
+   only those has nothing checked on a normal run. `validate` tells you.
+   Both the declaration and the stopping rule are hashed, so neither can be
+   moved after you have seen the numbers.
 
 2. **Assemble the inputs.** You need a baseline (the top expressed genes in the
    cell type, most expressed first), a disease signature (genes up and down in
@@ -80,22 +90,50 @@ testing the plumbing and nothing else.
    cLab evaluate manifest.json --control control.json --record-dir records/
    ```
 
-   [evaluate_manifest] Pass a control. `control.gene_set_jaccard_with_lead`
-   says how much of the lead's predicted gene set the control predicted too;
-   a high value means the input you changed barely moved the prediction.
+   [evaluate_manifest] Pass a control, and prefer one that varies the
+   **perturbation**:
+
+   ```bash
+   cLab init --perturbation metformin --smiles '<lead>' \
+     --control-perturbation aspirin --control-smiles '<other>'
+   ```
+
+   Then read `control.cross_overlap`, the overlap of every lead run against
+   every control run. If it matches each arm's own J
+   (`arms_indistinguishable: true`), the model gave the same answer to two
+   different drugs, so J is reading prompt stability rather than a response
+   to the perturbation, and no result from that pair means anything about the
+   drug. This is checkable with no ground truth and no external data, and it
+   is the first thing to run on a model you have not validated.
 
 ## Reading the result
 
 The loop samples in blocks and after each block computes J, the mean pairwise
-Jaccard overlap of the runs' signed top-k genes. It stops once J moves by no
-more than `stopping.overlap_tolerance` between blocks. `outcome` is:
+Jaccard overlap of the runs' signed top-k genes, with a jackknife confidence
+half-width. It stops once that half-width reaches
+`stopping.overlap_precision`. `outcome` is:
 
-- `consistent`: J settled at or above `stopping.overlap_min`.
-- `inconsistent`: J settled below it.
-- `exhausted`: J was still moving when `max_runs` ran out.
+- `consistent`: J reached that precision at or above `stopping.overlap_min`.
+- `inconsistent`: it reached that precision below it.
+- `exhausted`: J was not that precise when `max_runs` ran out.
 
 `agreement.gene_set` is G, the signed genes in the top k of a majority of
-runs. `agreement.overlap_by_block` shows the rule fire.
+runs. `agreement.half_width` and `agreement.interval` say how well J is known;
+`straddles_overlap_min: true` means the interval spans the threshold, so
+report the interval and not the label. `agreement.overlap_by_block` shows the
+rule fire.
+
+**J is reported with its `top_k`, and the pair travels together.** J rises
+with k and is 1.0 at k >= a run's emitted length, where it says nothing about
+the ranking (docs/overlap-sensitivity.md). Never quote `overlap_min` without
+its k, and if a warning says `top_k` is close to the run length, raise
+`decoding.max_new_tokens` or lower `top_k` rather than reading the number.
+
+**`hypothesis_check` is the declaration, judged part by part.** Each part
+carries what was predicted, what was observed and whether it held; `held:
+null` means a part could not be evaluated, including a J prediction that lands
+inside J's own half-width, which is too close to call. Report the parts, not
+just the one word in `against_declared_hypothesis`.
 
 **Read `warnings` first, and repeat anything in it to the user.** It carries
 synthetic inputs, a placeholder preamble, runs that failed to parse,
@@ -104,7 +142,9 @@ gene lists contradict its own raw text.
 
 `inconsistent` is a finding about the model in that context, not a reason to
 draw more samples. Do not raise `max_runs` and re-run to get a different
-answer; that is the thing the hashed stopping rule exists to prevent.
+answer, and do not lower `top_k` or `overlap_min` to turn an inconsistent
+result consistent; that is the thing the hashed stopping rule exists to
+prevent.
 
 The claim says only that model M at revision R predicted gene set G for
 perturbation P in context C, with run-to-run overlap J, under manifest hash H.
@@ -156,7 +196,10 @@ from those rather than taken on trust.
   deliberate: a wrong wrapper means the model never sees its trained format.
 - Do not fill a baseline or signature from memory. Use a pinned atlas query or
   a real case-control comparison, and record its file hash.
-- Do not raise thresholds or run counts after seeing a result.
+- Do not raise thresholds or run counts after seeing a result, and do not
+  touch `top_k` after seeing J.
+- Do not report a result from a lead and control whose arms are
+  indistinguishable: the model did not respond to what was varied.
 - Do not turn on experimental scoring after seeing a result and report R as
   if it had been planned.
 - Do not describe a prediction as a finding, a treatment, or medical advice.

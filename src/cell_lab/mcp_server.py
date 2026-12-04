@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from . import presets as presets_module
 from .doctor import diagnose
-from .manifest import Manifest, ManifestError
+from .manifest import Manifest, ManifestError, differences
 from .runners.factory import ALL_BACKENDS, ConfigError, build_runner
 from .scaffold import control_for, file_sha256, scaffold, summary
 from .schemas import ALL as SCHEMAS
@@ -124,6 +124,16 @@ def _tools() -> list[dict[str, Any]]:
                     "block_size": {"type": "integer", "default": 2},
                     "out_dir": {"type": "string", "default": "."},
                     "with_control": {"type": "boolean", "default": False},
+                    "control_smiles": {
+                        "type": "string",
+                        "description": (
+                            "SMILES of a second compound. Builds a control "
+                            "varying the perturbation rather than the cell "
+                            "context, which is what tests whether the model "
+                            "responds to the perturbation at all"
+                        ),
+                    },
+                    "control_perturbation": {"type": "string"},
                     "smoke": {
                         "type": "boolean",
                         "default": False,
@@ -169,11 +179,14 @@ def _tools() -> list[dict[str, Any]]:
         {
             "name": "evaluate_manifest",
             "description": (
-                "Run a manifest in blocks until run-to-run overlap J settles, "
-                "and return the outcome (consistent, inconsistent or "
-                "exhausted), the consensus gene set, warnings and one typed "
-                "claim. Read 'warnings' first. The stopping rule comes from "
-                "the manifest, not from this call."
+                "Run a manifest in blocks until run-to-run overlap J is known "
+                "to the precision the manifest asked for, and return the "
+                "outcome (consistent, inconsistent or exhausted), the "
+                "consensus gene set, the hypothesis checked part by part, "
+                "warnings and one typed claim. With a control, read "
+                "control.cross_overlap: if it matches each arm's own J, "
+                "overlap is reading prompt stability. Read 'warnings' first. "
+                "The stopping rule comes from the manifest, not this call."
             ),
             "inputSchema": {
                 "type": "object",
@@ -316,13 +329,26 @@ def _call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         fields = dict(args)
         out_dir = Path(fields.pop("out_dir", "."))
         with_control = bool(fields.pop("with_control", False))
+        control_smiles = str(fields.pop("control_smiles", "") or "")
+        control_perturbation = str(fields.pop("control_perturbation", "") or "")
         fields["genes"] = tuple(fields.get("genes") or ())
         manifest, attention = scaffold(**fields)
         out_dir.mkdir(parents=True, exist_ok=True)
         out = summary(manifest, attention)
         out["manifest"] = str(manifest.save(out_dir / "manifest.json"))
-        if with_control:
-            out["control"] = str(control_for(manifest).save(out_dir / "control.json"))
+        if with_control or control_smiles:
+            control = control_for(
+                manifest,
+                vary="perturbation" if control_smiles else "cell_context",
+                perturbation=control_perturbation,
+                smiles=control_smiles,
+            )
+            out["control"] = str(control.save(out_dir / "control.json"))
+            out["control_varies"] = [
+                d
+                for d in differences(manifest, control)
+                if not d.startswith(("lead.", "notes", "hypothesis."))
+            ]
         return out
 
     if name == "validate_manifest":

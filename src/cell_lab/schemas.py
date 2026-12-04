@@ -58,7 +58,7 @@ OUTCOMES = ["consistent", "inconsistent", "exhausted"]
 
 RESULT_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "cellgemma-agent-lab/result/2",
+    "$id": "cellgemma-agent-lab/result/3",
     "title": "CellGemma Agent Lab evaluation result",
     "description": (
         "What one evaluated manifest produced. An inconsistent or exhausted "
@@ -76,7 +76,7 @@ RESULT_SCHEMA: dict[str, Any] = {
         "claims",
     ],
     "properties": {
-        "schema": {"const": "cellgemma-agent-lab/result/2"},
+        "schema": {"const": "cellgemma-agent-lab/result/3"},
         "run_set_id": {"type": "string"},
         "manifest_sha256": {
             "type": "string",
@@ -85,11 +85,12 @@ RESULT_SCHEMA: dict[str, Any] = {
         "outcome": {
             "enum": OUTCOMES,
             "description": (
-                "Read from run-to-run overlap J alone. consistent: J settled "
-                "at or above stopping.overlap_min. inconsistent: J settled "
-                "below it, a fact about the model in this context. exhausted: "
-                "J was still moving when the run budget ran out, or there "
-                "were never two usable runs. A probe is always exhausted."
+                "Read from run-to-run overlap J alone. consistent: J reached "
+                "the precision stopping.overlap_precision asked for, at or "
+                "above stopping.overlap_min. inconsistent: it reached that "
+                "precision below it, a fact about the model in this context. "
+                "exhausted: J was not that precise when the run budget ran "
+                "out. A probe is always exhausted."
             ),
         },
         "verdict": {"type": "string", "description": "One line for a human."},
@@ -102,9 +103,29 @@ RESULT_SCHEMA: dict[str, Any] = {
             "enum": ["supported", "refuted", "undecided", "undeclared"],
             "description": (
                 "Compares the result with the hypothesis recorded before the "
-                "model ran. The hypothesis is stated in terms of R, so this "
-                "is undecided unless experimental scoring was requested."
+                "model ran. An agreement-shaped declaration "
+                "(hypothesis.min_overlap, hypothesis.predicted_genes) is "
+                "checked on every run; a reversal-score threshold is checked "
+                "only under experimental scoring. undecided means nothing "
+                "declared could be evaluated: see hypothesis_check.why."
             ),
+        },
+        "hypothesis_check": {
+            "type": "object",
+            "description": (
+                "The declaration checked part by part: each part carries what "
+                "was predicted, what was observed and whether it held. held "
+                "is null for a part that could not be evaluated, including a "
+                "J prediction that falls within J's own confidence "
+                "half-width, which is too close to call."
+            ),
+            "properties": {
+                "verdict": {
+                    "enum": ["supported", "refuted", "undecided", "undeclared"]
+                },
+                "parts": {"type": "array", "items": {"type": "object"}},
+                "why": {"type": "string"},
+            },
         },
         "agreement": {
             "description": "Null when fewer than two runs parsed.",
@@ -127,18 +148,61 @@ RESULT_SCHEMA: dict[str, Any] = {
                             "items": {"type": "number"},
                             "description": "J after each block, in order.",
                         },
-                        "settled": {"type": "boolean"},
+                        "half_width": {
+                            "type": ["number", "null"],
+                            "description": (
+                                "Jackknife 95% confidence half-width for J. "
+                                "Null below three runs. Stopping reads this, "
+                                "not the change between blocks, which shrinks "
+                                "with n whatever the model does."
+                            ),
+                        },
+                        "interval": {
+                            "type": ["array", "null"],
+                            "description": "J's confidence interval, clipped to [0, 1].",
+                        },
+                        "settled": {
+                            "type": "boolean",
+                            "description": (
+                                "Whether J is known to within "
+                                "stopping.overlap_precision."
+                            ),
+                        },
+                        "straddles_overlap_min": {
+                            "type": "boolean",
+                            "description": (
+                                "True when J's interval spans overlap_min, so "
+                                "the consistent/inconsistent label is not "
+                                "resolved by these runs."
+                            ),
+                        },
                         "gene_set": _GENE_SET,
                         "judged_by": {
                             "type": "object",
-                            "description": "top_k, overlap_min, overlap_tolerance.",
+                            "description": (
+                                "top_k, overlap_min, overlap_precision. "
+                                "top_k and overlap_min are a coupled pair: J "
+                                "rises with k, so a threshold is meaningless "
+                                "without the k it was set for."
+                            ),
                         },
                     },
                 },
             ],
         },
         "experimental_scoring": _EXPERIMENTAL_SCORING,
-        "control": {"type": ["object", "null"]},
+        "control": {
+            "type": ["object", "null"],
+            "description": (
+                "The control arm in the same terms as the lead, plus "
+                "cross_overlap: the mean overlap of every lead run against "
+                "every control run. When the arms differ in the perturbation "
+                "and cross_overlap is indistinguishable from each arm's own "
+                "J (arms_indistinguishable), J is reading prompt stability "
+                "rather than a response to the perturbation. varies lists the "
+                "dotted manifest paths that actually differ."
+            ),
+        },
         "backend": {"type": "object"},
         "parse_failures": {"type": "array", "items": {"type": "string"}},
         "per_run": {"type": "array"},

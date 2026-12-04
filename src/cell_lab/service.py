@@ -17,10 +17,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .agreement import Agreement, jaccard, measure
+from .agreement import Agreement, cross_overlap, jaccard, measure
 from .dialects import describe as describe_dialect
-from .loop import RunSet, declared_outcome, run_until_settled, verdict
-from .manifest import DecodingSpec, Manifest, ManifestError, StoppingPolicy
+from .loop import RunSet, judge, run_until_settled, verdict
+from .manifest import (
+    DecodingSpec,
+    Manifest,
+    ManifestError,
+    StoppingPolicy,
+    differences,
+)
 from .prompt import build_prompt, dialect_for
 from .runners.base import Runner
 from .runners.factory import describe_config
@@ -48,6 +54,7 @@ class Result:
     n_runs: int
     against_declared_hypothesis: str
     reproducible: bool
+    hypothesis_check: dict[str, Any] = field(default_factory=dict)
     spread: Spread | None = None
     manifest_sha256: str = ""
     control: dict[str, Any] | None = None
@@ -61,7 +68,7 @@ class Result:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "schema": "cellgemma-agent-lab/result/2",
+            "schema": "cellgemma-agent-lab/result/3",
             "run_set_id": self.run_set_id,
             "manifest_sha256": self.manifest_sha256,
             "outcome": self.outcome,
@@ -69,6 +76,7 @@ class Result:
             "n_runs": self.n_runs,
             "reproducible": self.reproducible,
             "against_declared_hypothesis": self.against_declared_hypothesis,
+            "hypothesis_check": self.hypothesis_check,
             "agreement": None
             if self.agreement is None
             else self.agreement.to_dict(),
@@ -126,9 +134,31 @@ def _warnings(runset: RunSet) -> list[str]:
         )
     if runset.outcome == "exhausted" and runset.agreement is not None:
         out.append(
-            "run-to-run overlap was still moving when the run budget ran out, "
-            "so the consensus gene set is provisional"
+            "the run budget ran out before run-to-run overlap reached the "
+            "precision the manifest asked for, so the consensus gene set is "
+            "provisional"
         )
+    if (
+        runset.agreement is not None
+        and runset.agreement.half_width is not None
+        and not runset.agreement.consistent_is_certain
+    ):
+        low, high = runset.agreement.interval
+        out.append(
+            f"J's confidence interval ({low:.2f} to {high:.2f}) straddles "
+            f"overlap_min {runset.agreement.overlap_min}, so the "
+            f"consistent/inconsistent label is not resolved by these runs"
+        )
+    agreement = runset.agreement
+    if agreement is not None:
+        genes = [len(p) for p in runset.predictions]
+        if genes and min(genes) <= agreement.top_k:
+            out.append(
+                f"top_k is {agreement.top_k} but the shortest run emitted "
+                f"{min(genes)} genes, so J is inflated toward 1.0: at k equal "
+                f"to a run's length every pair of runs holds the same gene "
+                f"set whatever the ranking (docs/overlap-sensitivity.md)"
+            )
     if runset.spread is not None:
         out.append(
             "experimental scoring is on: R depends on the scoring block's "
@@ -158,11 +188,14 @@ def _warnings(runset: RunSet) -> list[str]:
                 "the preamble is the scaffold placeholder, not the trained "
                 "template: the model was not prompted in the format it learned"
             )
-        if runset.spread is None:
+        if (
+            not manifest.hypothesis.is_agreement_shaped
+            and runset.spread is None
+        ):
             out.append(
-                "the hypothesis's direction and threshold are stated in terms "
-                "of R, which only experimental scoring computes, so "
-                "against_declared_hypothesis is undecided"
+                "the hypothesis declares nothing checkable on the default "
+                "path: set hypothesis.min_overlap or "
+                "hypothesis.predicted_genes, or its threshold stays unchecked"
             )
     if runset.n and runset.n < 4:
         out.append(f"only {runset.n} usable runs: too few to read agreement from")
@@ -250,6 +283,8 @@ def evaluate(
                     scoring=arm.screen.scoring,
                 )
 
+    verdict_on_declaration = judge(runset)
+
     result = Result(
         run_set_id=manifest.run_set_id,
         manifest_sha256=manifest.sha256(),
@@ -258,7 +293,8 @@ def evaluate(
         agreement=runset.agreement,
         spread=runset.spread,
         n_runs=runset.n,
-        against_declared_hypothesis=declared_outcome(runset),
+        against_declared_hypothesis=verdict_on_declaration["verdict"],
+        hypothesis_check=verdict_on_declaration,
         reproducible=True,
         parse_failures=runset.parse_failures,
         per_run=_per_run(runset),
@@ -275,6 +311,21 @@ def evaluate(
 
     if control_runset is not None:
         result.control = _control_summary(control, control_runset, runset)
+        summary = result.control
+        if summary["arms_indistinguishable"]:
+            varied = ", ".join(summary["varies"][:4]) or "nothing the model sees"
+            result.warnings.append(
+                f"the two arms overlap each other (cross J "
+                f"{summary['cross_overlap']:.2f}) at least as much as the "
+                f"lead overlaps itself (J {runset.agreement.overlap:.2f}), "
+                f"though they differ in {varied}: on these runs J is reading "
+                f"prompt stability rather than a response to what was varied"
+            )
+        if summary["varies_perturbation"] is False:
+            result.warnings.append(
+                "the control does not vary the perturbation, so cross_overlap "
+                "does not test whether the model responds to the perturbation"
+            )
 
     if record_dir is not None:
         from .record import write_record
@@ -311,15 +362,57 @@ def _control_summary(
 ) -> dict[str, Any]:
     """The control arm, described in the same terms as the lead.
 
-    ``gene_set_jaccard_with_lead`` is the overlap of the two consensus sets:
-    how much of what the lead predicted, the control predicted too.
+    The number to read here is ``cross_overlap``: the mean Jaccard overlap of
+    every lead run against every control run. Compared with each arm's own J,
+    it says whether the model responded to the input that was varied at all.
+    If two arms differ in the perturbation and overlap each other about as
+    much as they overlap themselves, J is measuring prompt stability rather
+    than a response to the perturbation, and that is checkable here with no
+    ground truth and no external data.
+
+    ``varies`` is the dotted paths where the two manifests differ, so the
+    comparison names what was actually varied instead of trusting the label.
     """
     a, ca = runset.agreement, control_runset.agreement
+    lead_manifest = runset.manifest
+    varies = (
+        differences(lead_manifest, control) if lead_manifest is not None else []
+    )
+    cross = (
+        cross_overlap(
+            runset.predictions,
+            control_runset.predictions,
+            k=runset.screen.stopping.top_k,
+        )
+        if runset.predictions and control_runset.predictions
+        else None
+    )
+    within = [
+        value
+        for value in (
+            None if a is None else a.overlap,
+            None if ca is None else ca.overlap,
+        )
+        if value is not None
+    ]
+    indistinguishable = None
+    if cross is not None and a is not None:
+        margin = a.half_width or 0.0
+        indistinguishable = cross >= a.overlap - margin
+
     out: dict[str, Any] = {
         "manifest_sha256": control.sha256(),
         "n_runs": control_runset.n,
         "outcome": control_runset.outcome,
         "overlap": None if ca is None else ca.overlap,
+        "varies": varies,
+        "varies_perturbation": any(v.startswith("perturbation") for v in varies),
+        "cross_overlap": cross,
+        "within_overlap_min": min(within) if within else None,
+        "cross_vs_within_ratio": None
+        if cross is None or not within or min(within) == 0
+        else round(cross / min(within), 4),
+        "arms_indistinguishable": indistinguishable,
         "gene_set": None if ca is None else ca.gene_set.to_dict(),
         "gene_set_jaccard_with_lead": None
         if a is None or ca is None
@@ -367,7 +460,7 @@ def probe(
             runset.predictions,
             top_k=policy.top_k,
             overlap_min=policy.overlap_min,
-            overlap_tolerance=policy.overlap_tolerance,
+            overlap_precision=policy.overlap_precision,
         )
     # A probe draws a fixed count with no stopping rule, so it always ends
     # with its budget spent.
@@ -381,6 +474,7 @@ def probe(
         n_runs=runset.n,
         against_declared_hypothesis="undeclared",
         reproducible=False,
+        hypothesis_check={"verdict": "undeclared", "parts": [], "why": "no manifest"},
         parse_failures=runset.parse_failures,
         per_run=_per_run(runset),
         backend=describe_config(runner),
@@ -523,6 +617,8 @@ def reproduce(
         "control_note": control_note,
         "original_control_overlap": original_control.get("overlap"),
         "fresh_control_overlap": (fresh.control or {}).get("overlap"),
+        "original_cross_overlap": original_control.get("cross_overlap"),
+        "fresh_cross_overlap": (fresh.control or {}).get("cross_overlap"),
         "note": (
             "Agreement is a tolerance band, not equality. Sampling and hardware "
             "differences move the last decimals even when nothing is wrong. With "
@@ -582,7 +678,18 @@ def validate(manifest: Manifest) -> dict[str, Any]:
             f"about {expected_genes} genes, short of the {2 * top_k} that a "
             f"top-{top_k} overlap needs. Raise it to about {needed}, or lower "
             f"stopping.top_k. The model does not stop on its own, so this cap "
-            f"alone decides the list length."
+            f"alone decides the list length. J rises with k and reaches 1.0 "
+            f"when k covers the whole emitted list, so too large a k inflates "
+            f"it (docs/overlap-sensitivity.md)."
+        )
+    if not manifest.hypothesis.is_agreement_shaped:
+        advisories.append(
+            "the hypothesis declares only a reversal-score threshold, which "
+            "is experimental and not computed by default, so nothing it "
+            "declares will be checked on a default run. Add "
+            "hypothesis.min_overlap (a J you predict) or "
+            "hypothesis.predicted_genes (signed genes you predict will be in "
+            "the consensus set)."
         )
     if manifest.cell_context.synthetic or manifest.disease_signature.synthetic:
         advisories.append(
@@ -603,6 +710,13 @@ def validate(manifest: Manifest) -> dict[str, Any]:
         "manifest_sha256": manifest.sha256(),
         "hypothesis": manifest.hypothesis.statement,
         "refutation": manifest.hypothesis.refutation,
+        "declares": {
+            "min_overlap": manifest.hypothesis.min_overlap,
+            "predicted_genes": list(manifest.hypothesis.predicted_genes),
+            "predicted_genes_mode": manifest.hypothesis.predicted_genes_mode,
+            "reversal_threshold": manifest.hypothesis.threshold,
+            "checkable_by_default": manifest.hypothesis.is_agreement_shaped,
+        },
         "prompt_characters": len(prompt),
         "source_genes": len(manifest.cell_context.source_genes),
         "signature_genes": len(manifest.disease_signature.up)

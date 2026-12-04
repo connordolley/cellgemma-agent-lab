@@ -34,7 +34,7 @@ from test_core import (
 def test_the_agent_cannot_move_the_stopping_rule_without_changing_the_hash():
     loose = make_manifest(stopping=StoppingPolicy(block_size=2, max_runs=8))
     tight = make_manifest(
-        stopping=StoppingPolicy(block_size=2, max_runs=8, overlap_tolerance=0.2)
+        stopping=StoppingPolicy(block_size=2, max_runs=8, overlap_precision=0.2)
     )
     assert loose.sha256() != tight.sha256()
 
@@ -49,7 +49,7 @@ def test_the_agreement_carries_the_rule_it_was_judged_by():
     judged = result.to_dict()["agreement"]["judged_by"]
     policy = make_manifest().stopping
     assert judged["overlap_min"] == policy.overlap_min
-    assert judged["overlap_tolerance"] == policy.overlap_tolerance
+    assert judged["overlap_precision"] == policy.overlap_precision
     assert judged["top_k"] == policy.top_k
 
 
@@ -58,12 +58,14 @@ def test_evaluate_returns_a_complete_json_serializable_result():
     payload = result.to_dict()
 
     json.dumps(payload)
-    assert payload["schema"] == "cellgemma-agent-lab/result/2"
+    assert payload["schema"] == "cellgemma-agent-lab/result/3"
     assert payload["reproducible"] is True
     assert payload["manifest_sha256"] == make_manifest().sha256()
     assert payload["n_runs"] >= 4
     assert payload["outcome"] == "consistent"
     assert payload["agreement"]["settled"] is True
+    assert payload["agreement"]["half_width"] <= 0.05
+    assert len(payload["agreement"]["interval"]) == 2
     assert payload["agreement"]["gene_set"]["id"].startswith("GENESET:")
     assert payload["experimental_scoring"] is None
     assert payload["against_declared_hypothesis"] == "undecided"
@@ -128,12 +130,130 @@ def test_evaluate_reports_the_control_alongside_the_result():
     assert result.control["outcome"] == "inconsistent"
     assert result.control["overlap"] < result.agreement.overlap
     assert 0.0 <= result.control["gene_set_jaccard_with_lead"] < 0.5
+    assert result.control["cross_overlap"] < result.agreement.overlap
     assert result.control["experimental_scoring"] is None
 
     scored = evaluate(
         make_manifest(), runner, control=control, experimental_scoring=True
     )
     assert scored.spread.median > scored.control["experimental_scoring"]["median"]
+
+
+def test_cross_arm_overlap_is_reported_for_every_control():
+    from cell_lab import Perturbation
+
+    control = make_manifest(
+        perturbation=Perturbation(
+            kind="small_molecule", description="Compound inert", smiles="CC"
+        ),
+        hypothesis=Hypothesis(
+            statement="a different compound gives a different answer",
+            refutation="the arms are indistinguishable",
+            expected_direction="none",
+        ),
+    )
+    runner = DispatchRunner("Compound inert", flat_runner(), reversing_runner())
+    summary = evaluate(make_manifest(), runner, control=control).control
+
+    assert summary["cross_overlap"] is not None
+    assert summary["varies_perturbation"] is True
+    assert "perturbation.smiles" in summary["varies"]
+    assert summary["cross_vs_within_ratio"] is not None
+    assert summary["arms_indistinguishable"] is False
+
+
+def test_a_model_ignoring_the_perturbation_is_caught_with_no_ground_truth():
+    """Both arms get the same runner, so neither responds to the compound.
+
+    Cross-arm J then matches each arm's own J, which is the signature of
+    overlap measuring prompt stability rather than a response. No external
+    data, no labels, no signature needed.
+    """
+    from cell_lab import Perturbation
+
+    control = make_manifest(
+        perturbation=Perturbation(
+            kind="small_molecule", description="Compound inert", smiles="CC"
+        ),
+        hypothesis=Hypothesis(
+            statement="a different compound gives a different answer",
+            refutation="the arms are indistinguishable",
+            expected_direction="none",
+        ),
+    )
+    result = evaluate(make_manifest(), reversing_runner(), control=control)
+    summary = result.control
+
+    assert summary["varies_perturbation"] is True
+    assert summary["arms_indistinguishable"] is True
+    assert summary["cross_vs_within_ratio"] == pytest.approx(1.0, abs=0.1)
+    assert any("prompt stability" in w for w in result.warnings)
+
+
+def test_a_control_that_does_not_vary_the_perturbation_says_so():
+    from cell_lab import CellContext
+
+    control = make_manifest(
+        cell_context=CellContext(name="other", source_genes=("ZZZ", "YYY")),
+        hypothesis=Hypothesis(
+            statement="an unrelated context",
+            refutation="it matches",
+            expected_direction="none",
+        ),
+    )
+    result = evaluate(make_manifest(), reversing_runner(), control=control)
+    assert result.control["varies_perturbation"] is False
+    assert any("does not vary the perturbation" in w for w in result.warnings)
+
+
+def test_an_agreement_hypothesis_is_judged_with_no_scoring_requested():
+    declared = make_manifest(
+        hypothesis=Hypothesis(
+            statement="the model answers repeatably here",
+            refutation="J settles below 0.5",
+            min_overlap=0.5,
+        )
+    )
+    payload = evaluate(declared, reversing_runner()).to_dict()
+
+    assert payload["experimental_scoring"] is None
+    assert payload["against_declared_hypothesis"] == "supported"
+    assert payload["hypothesis_check"]["parts"][0]["part"] == "min_overlap"
+
+
+def test_validate_warns_when_the_declaration_cannot_be_checked_by_default():
+    bare = make_manifest(
+        hypothesis=Hypothesis(
+            statement="metformin reverses it",
+            refutation="the score misses the threshold",
+            threshold=0.2,
+        )
+    )
+    report = validate(bare)
+    assert report["declares"]["checkable_by_default"] is False
+    assert any("nothing it declares will be checked" in a for a in report["advisories"])
+
+    declared = make_manifest(
+        hypothesis=Hypothesis(
+            statement="the model answers repeatably",
+            refutation="J settles below 0.5",
+            min_overlap=0.5,
+        )
+    )
+    assert validate(declared)["declares"]["checkable_by_default"] is True
+
+
+def test_validate_warns_when_top_k_is_close_to_the_emitted_list_length():
+    from cell_lab import DecodingSpec
+
+    tight = make_manifest(decoding=DecodingSpec(max_new_tokens=128))
+    assert any("J rises with k" in a for a in validate(tight)["advisories"])
+
+
+def test_an_inflated_top_k_is_warned_about_in_the_result():
+    narrow = make_manifest(stopping=StoppingPolicy(block_size=4, max_runs=8, top_k=400))
+    result = evaluate(narrow, reversing_runner())
+    assert any("inflated toward 1.0" in w for w in result.warnings)
 
 
 def test_an_unconvincing_result_is_reported_not_raised():
@@ -259,7 +379,7 @@ def test_cli_evaluate_writes_only_json_to_stdout(tmp_path):
 
     code, payload = _cli("evaluate", str(path), "--backend", "fake")
     assert code == 0
-    assert payload["schema"] == "cellgemma-agent-lab/result/2"
+    assert payload["schema"] == "cellgemma-agent-lab/result/3"
     assert payload["manifest_sha256"] == manifest.sha256()
     assert payload["experimental_scoring"] is None
 

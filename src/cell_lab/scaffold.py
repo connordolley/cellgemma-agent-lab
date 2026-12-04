@@ -179,6 +179,8 @@ def scaffold(
         )
 
     subject = disease or signature.name
+    top_k = StoppingPolicy().top_k
+    min_overlap = StoppingPolicy().overlap_min
     manifest = Manifest(
         lead=Lead(
             source="scaffold",
@@ -188,15 +190,20 @@ def scaffold(
         ),
         hypothesis=Hypothesis(
             statement=(
-                f"{perturbation} reverses the {subject} signature"
-                + (f" in {cell_type}." if cell_type else ".")
+                f"The model predicts a repeatable transcriptional response to "
+                f"{perturbation}"
+                + (f" in {cell_type}" if cell_type else "")
+                + f", and that response opposes the {subject} signature."
             ),
             refutation=(
-                "The runs disagree with each other (run-to-run overlap settles "
-                "below stopping.overlap_min), or, under experimental scoring, "
-                "the median reversal score does not clear the threshold."
+                f"Run-to-run overlap J settles below {min_overlap} at top_k "
+                f"{top_k}, or, under experimental scoring, the median reversal "
+                f"score does not clear the threshold."
             ),
             expected_direction="reversal",
+            #: Agreement-shaped, so it is checked on the default path rather
+            #: than waiting on an experimental score.
+            min_overlap=min_overlap,
         ),
         perturbation=Perturbation(
             kind=kind,
@@ -221,14 +228,101 @@ def scaffold(
     return manifest, attention
 
 
-def control_for(manifest: Manifest, *, name: str = "") -> Manifest:
-    """A matched control: same signature, a different cell context.
+def control_for(
+    manifest: Manifest,
+    *,
+    name: str = "",
+    vary: str = "cell_context",
+    perturbation: str = "",
+    smiles: str = "",
+    genes: tuple[str, ...] = (),
+) -> Manifest:
+    """A matched control, varying exactly one thing the model sees.
+
+    ``vary="perturbation"`` builds the arm that answers the question J cannot
+    answer on its own: does the model respond to the drug, or is it
+    reproducing the prompt? It needs a real second perturbation, supplied by
+    the caller, because inventing a stand-in compound would be a scientific
+    choice this function has no business making.
+
+    ``vary="cell_context"`` (the default) swaps the baseline instead.
 
     It answers "would any input have scored this well?", so it changes exactly
     one thing. The context must differ from the lead's: the hypothesis never
     reaches the model, so changing only the wording gives a byte-identical
     prompt and a control that agrees perfectly while testing nothing.
     """
+    if vary not in ("cell_context", "perturbation"):
+        raise ManifestError(
+            f"unknown control axis {vary!r}",
+            path="vary",
+            expected="'cell_context' or 'perturbation'",
+            got=vary,
+        )
+
+    if vary == "perturbation":
+        kind = manifest.perturbation.kind
+        if kind == "small_molecule" and not smiles:
+            raise ManifestError(
+                "a perturbation control needs a second compound, and this "
+                "function will not invent one",
+                path="smiles",
+                expected="the SMILES of a different compound to run as the control arm",
+                fix=(
+                    "Pass smiles= (and perturbation= for its name) with a "
+                    "compound you chose on purpose, such as an inactive "
+                    "analogue or an unrelated drug."
+                ),
+            )
+        if kind in ("crispr", "cytokine") and not genes:
+            raise ManifestError(
+                f"a perturbation control for a {kind} arm needs different genes",
+                path="genes",
+                expected="one or more gene symbols for the control arm",
+                fix="Pass genes= with the target(s) the control arm perturbs.",
+            )
+        label = perturbation or (smiles or ", ".join(genes))
+        replacement = replace(
+            manifest.perturbation,
+            description=_describe(kind, label, manifest.cell_context.name),
+            smiles=smiles or manifest.perturbation.smiles,
+            inchikey="",
+            genes=tuple(genes) or manifest.perturbation.genes,
+        )
+        if replacement == manifest.perturbation:
+            raise ManifestError(
+                "the control perturbation matches the lead's, so the arms "
+                "would send the model the same prompt",
+                path="perturbation",
+                expected="a perturbation differing from the lead's",
+                got=label,
+            )
+        return replace(
+            manifest,
+            lead=replace(manifest.lead, source=f"{manifest.lead.source}/control"),
+            hypothesis=replace(
+                manifest.hypothesis,
+                statement=(
+                    name
+                    or f"{label} produces a different predicted response "
+                    "than the lead perturbation in this context."
+                ),
+                refutation=(
+                    "This arm's runs overlap the lead's about as much as "
+                    "either arm overlaps itself, meaning the model did not "
+                    "respond to which perturbation it was given."
+                ),
+                expected_direction="none",
+                min_overlap=manifest.hypothesis.min_overlap,
+            ),
+            perturbation=replacement,
+            notes=(
+                "Perturbation control scaffolded by `cLab init`. Read "
+                "control.cross_overlap: if it matches each arm's own J, "
+                "overlap is measuring prompt stability."
+            ),
+        )
+
     preset_id = CONTROL_CONTEXT
     if manifest.cell_context.source_genes == presets.cell_context(
         preset_id
@@ -269,7 +363,11 @@ def control_for(manifest: Manifest, *, name: str = "") -> Manifest:
                     "unrelated context."
                 )
             ),
-            refutation="The score in this unrelated context clears zero.",
+            refutation=(
+                "This arm's runs overlap the lead's about as much as either "
+                "arm overlaps itself, meaning the varied input changed "
+                "nothing the model responded to."
+            ),
             expected_direction="none",
         ),
         cell_context=context,
