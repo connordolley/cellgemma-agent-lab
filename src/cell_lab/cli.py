@@ -185,14 +185,13 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     runner = _build_runner(args, manifest)
 
     def report(runset) -> None:
-        spread = runset.spread
+        agreement = runset.agreement
         _event(
             args.progress,
             event="block",
             run_set_id=manifest.run_set_id,
             n_runs=runset.n,
-            median=None if spread is None else round(spread.median, 4),
-            iqr=None if spread is None else round(spread.iqr, 4),
+            overlap=None if agreement is None else round(agreement.overlap, 4),
         )
 
     _event(
@@ -208,6 +207,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         record_dir=args.record_dir,
         on_exists=args.on_exists,
         on_block=report,
+        experimental_scoring=args.experimental_scoring,
     )
     _event(
         args.progress,
@@ -251,6 +251,7 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
             _build_runner(args),
             record_dir=args.record_dir,
             on_exists=args.on_exists,
+            experimental_scoring=args.experimental_scoring,
         )
     )
 
@@ -378,7 +379,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.set_defaults(func=cmd_prompt)
 
-    p = sub.add_parser("evaluate", help="run a manifest and score it")
+    p = sub.add_parser(
+        "evaluate", help="run a manifest until run-to-run overlap settles, and record it"
+    )
     p.add_argument("manifest", type=Path)
     p.add_argument("--control", type=Path, help="manifest for the local control")
     p.add_argument("--record-dir", type=Path, default=None)
@@ -398,6 +401,16 @@ def main(argv: list[str] | None = None) -> int:
         choices=["text", "jsonl", "none"],
         help="jsonl emits one progress object per line on stderr, for a "
         "calling program rather than a person",
+    )
+    p.add_argument(
+        "--experimental-scoring",
+        action="store_true",
+        help=(
+            "also compute the reversal score R and report it beside the "
+            "result. Off by default: R's sign can depend on its own scoring "
+            "parameters (docs/scoring-sensitivity.md), so it never sets the "
+            "outcome, the stopping point or the claim"
+        ),
     )
     _add_backend_args(p)
     p.set_defaults(func=cmd_evaluate)
@@ -429,6 +442,16 @@ def main(argv: list[str] | None = None) -> int:
             "a replay lands on the same hash-keyed path as the record it "
             "replays. replay (default) writes beside it under replays/; "
             "refuse stops; overwrite replaces the original"
+        ),
+    )
+    p.add_argument(
+        "--experimental-scoring",
+        action="store_true",
+        help=(
+            "also compute the reversal score R and report it beside the "
+            "result. Off by default: R's sign can depend on its own scoring "
+            "parameters (docs/scoring-sensitivity.md), so it never sets the "
+            "outcome, the stopping point or the claim"
         ),
     )
     _add_backend_args(p)

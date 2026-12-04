@@ -463,8 +463,8 @@ def test_a_replay_re_runs_the_control_and_keeps_the_original(tmp_path):
     report = reproduce(root, runner, record_dir=tmp_path)
     assert report["control_replayed"] is True
     assert report["comparable"] is True
-    assert report["original_control_median"] is not None
-    assert report["fresh_control_median"] == report["original_control_median"]
+    assert report["original_control_overlap"] is not None
+    assert report["fresh_control_overlap"] == report["original_control_overlap"]
     assert (root / "record.json").read_text() == before
 
 

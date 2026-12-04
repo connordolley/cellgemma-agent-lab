@@ -120,15 +120,18 @@ def write_record(
                 "genes": len(prediction),
                 "dropped_tokens": prediction.dropped,
                 "out_of_vocab": list(prediction.out_of_vocab),
-                "reversal_score": reversal_score(prediction, up, down)
-                if screen.is_scored
+                "reversal_score": reversal_score(
+                    prediction, up, down, scoring=screen.scoring
+                )
+                if runset.spread is not None
                 else None,
             }
         )
 
     spread = runset.spread
+    agreement = runset.agreement
     summary = {
-        "schema": "cellgemma-agent-lab/record/2",
+        "schema": "cellgemma-agent-lab/record/3",
         "replay_of": replay_of,
         "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "manifest_sha256": manifest.sha256() if manifest is not None else None,
@@ -146,23 +149,22 @@ def write_record(
         },
         "outcome": runset.outcome,
         "against_declared_hypothesis": declared_outcome(runset),
-        "spread": None
-        if spread is None
-        else {
-            "n": spread.n,
-            "median": spread.median,
-            "iqr": spread.iqr,
-            "low": spread.low,
-            "high": spread.high,
-            "gene_overlap": spread.gene_overlap,
-            "is_stable": spread.is_stable,
-        },
+        "agreement": None if agreement is None else agreement.to_dict(),
+        "experimental_scoring": None if spread is None else spread.to_dict(),
         "control": None
-        if control is None or control.spread is None
+        if control is None
         else {
-            "n": control.spread.n,
-            "median": control.spread.median,
-            "iqr": control.spread.iqr,
+            "n": control.n,
+            "outcome": control.outcome,
+            "overlap": None
+            if control.agreement is None
+            else control.agreement.overlap,
+            "gene_set": None
+            if control.agreement is None
+            else control.agreement.gene_set.to_dict(),
+            "experimental_scoring": None
+            if control.spread is None
+            else control.spread.to_dict(),
             "manifest_sha256": None
             if control.manifest is None
             else control.manifest.sha256(),
@@ -190,7 +192,17 @@ def write_record(
 
 
 def _readme(summary: dict) -> str:
-    spread = summary["spread"] or {}
+    agreement = summary["agreement"] or {}
+    gene_set = agreement.get("gene_set") or {}
+    spread = summary["experimental_scoring"]
+    scoring_rows = (
+        [
+            f"| Experimental: median reversal score | {spread['median']:+.3f} |",
+            f"| Experimental: interquartile range of R | {spread['iqr']:.3f} |",
+        ]
+        if spread
+        else []
+    )
     hypothesis = summary["hypothesis"]
     head = (
         [
@@ -218,20 +230,32 @@ def _readme(summary: dict) -> str:
             "",
             (
                 f"Manifest sha256 `{summary['manifest_sha256']}`. "
-                "Re-run it and compare; the median and spread are the result, "
-                "never a single run."
+                "Re-run it and compare; the agreement across runs is the "
+                "result, never a single run."
                 if summary["manifest_sha256"]
                 else "No manifest, so nothing here can be reproduced by anyone else."
             ),
             "",
             "| | |",
             "| --- | --- |",
-            f"| Runs | {spread.get('n', 0)} |",
-            f"| Median reversal score | {spread.get('median', float('nan')):+.3f} |",
-            f"| Interquartile range | {spread.get('iqr', float('nan')):.3f} |",
-            f"| Top-gene overlap between runs | "
-            f"{spread.get('gene_overlap', float('nan')):.2f} |",
+            f"| Outcome | {summary['outcome']} |",
+            f"| Runs | {agreement.get('n', 0)} |",
+            f"| Run-to-run overlap J | "
+            f"{agreement.get('overlap', float('nan')):.2f} |",
+            f"| Consensus gene set | {len(gene_set.get('up', ()))} up, "
+            f"{len(gene_set.get('down', ()))} down |",
+            *scoring_rows,
             "",
+            *(
+                [
+                    "R is experimental: its sign can depend on the scoring "
+                    "block (docs/scoring-sensitivity.md). It decided nothing "
+                    "here.",
+                    "",
+                ]
+                if spread
+                else []
+            ),
             "Research leads, not findings, and not medical advice.",
             "",
         ]

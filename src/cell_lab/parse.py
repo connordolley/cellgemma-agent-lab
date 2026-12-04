@@ -30,8 +30,8 @@ class Prediction:
     signs: tuple[int, ...]
     dropped: int = 0
     out_of_vocab: tuple[str, ...] = ()
-    #: Signed magnitudes, when the model gave them: log-fold-changes from a
-    #: decoder, or numbers in a structured reply. Empty when the output was an
+    #: Signed magnitudes, when the model gave them: numbers in a structured
+    #: reply. Empty when the output was an
     #: order with no magnitudes, which is the CellGemma token case.
     weights: tuple[float, ...] = ()
 
@@ -56,14 +56,18 @@ class Prediction:
     def down(self) -> tuple[str, ...]:
         return tuple(g for g, s in zip(self.genes, self.signs) if s < 0)
 
-    def signed_ranking(self) -> list[tuple[str, float]]:
+    def signed_ranking(
+        self, *, ramp: str = "linear", half_life: float = 0.0
+    ) -> list[tuple[str, float]]:
         """Genes ordered most-up first to most-down last, with a signed weight.
 
-        When the model gave magnitudes, those are used directly. When it gave
-        only an order, position stands in for magnitude: the first gene emitted
-        gets weight 1.0 and the last a weight near 0, carrying its own sign.
-        Either way, sorting by the signed weight produces the ranking the
-        enrichment score reads.
+        When the model gave magnitudes, those are used directly and ``ramp`` is
+        ignored. When it gave only an order, position stands in for magnitude,
+        carrying the gene's own sign: ``linear`` gives the first gene emitted
+        1.0 and the last 1/n; ``exponential`` halves every ``half_life``
+        fraction of the list. Both ramps are monotone, so they produce the same
+        order and differ only in the magnitudes the score's weight exponent
+        reads.
         """
         n = len(self.genes)
         if n == 0:
@@ -71,9 +75,17 @@ class Prediction:
         if self.weights:
             weighted = list(zip(self.genes, self.weights))
         else:
+            if ramp == "linear":
+                magnitude = [(n - i) / n for i in range(n)]
+            elif ramp == "exponential":
+                if not half_life > 0.0:
+                    raise ValueError("an exponential ramp needs half_life > 0")
+                magnitude = [0.5 ** (i / (half_life * n)) for i in range(n)]
+            else:
+                raise ValueError(f"unknown ramp {ramp!r}")
             weighted = [
-                (gene, sign * (n - i) / n)
-                for i, (gene, sign) in enumerate(zip(self.genes, self.signs))
+                (gene, sign * m)
+                for gene, sign, m in zip(self.genes, self.signs, magnitude)
             ]
         weighted.sort(key=lambda pair: pair[1], reverse=True)
         return weighted

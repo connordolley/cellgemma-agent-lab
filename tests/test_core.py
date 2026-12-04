@@ -29,6 +29,7 @@ from cell_lab import (
     summarize,
     write_record,
 )
+from cell_lab.agreement import GeneSet, consensus, mean_pairwise_overlap, measure
 from cell_lab.runners.fake import FakeRunner
 
 UP = ("AAA", "BBB", "CCC", "DDD")
@@ -197,34 +198,117 @@ def test_score_is_symmetric_under_flipping_the_signature():
     assert reversal_score(p, UP, DOWN) == pytest.approx(-reversal_score(p, DOWN, UP))
 
 
-def test_spread_reports_overlap_and_width():
+def test_experimental_spread_reports_width():
     preds = [parse_prediction(" ".join(f"+{g}" for g in UP + FILLER[:10]))] * 4
     spread = summarize(preds, UP, DOWN)
     assert spread.n == 4
     assert spread.iqr == pytest.approx(0.0)
-    assert spread.gene_overlap == pytest.approx(1.0)
+
+
+def test_identical_runs_overlap_completely_and_agree_on_their_genes():
+    pred = parse_prediction(" ".join(["+AAA", "-BBB", "+CCC"]))
+    agreement = measure(
+        [pred] * 4, top_k=100, overlap_min=0.4, overlap_tolerance=0.05
+    )
+    assert agreement.overlap == pytest.approx(1.0)
+    assert agreement.gene_set.up == ("AAA", "CCC")
+    assert agreement.gene_set.down == ("BBB",)
+
+
+def test_overlap_is_signed_so_a_flipped_gene_is_a_disagreement():
+    a = parse_prediction("+AAA +BBB")
+    b = parse_prediction("+AAA -BBB")
+    assert mean_pairwise_overlap([a, b]) == pytest.approx(1 / 3)
+
+
+def test_the_consensus_set_needs_a_strict_majority_of_runs():
+    runs = [
+        parse_prediction("+AAA +BBB"),
+        parse_prediction("+AAA +CCC"),
+        parse_prediction("+AAA +BBB"),
+        parse_prediction("+AAA -BBB"),
+    ]
+    # BBB is up in exactly half the runs: not a majority.
+    assert consensus(runs).up == ("AAA",)
+    assert consensus(runs).down == ()
+
+
+def test_the_gene_set_id_ignores_order():
+    assert GeneSet(up=("A", "B")).id == GeneSet(up=("B", "A")).id
+    assert GeneSet(up=("A",)).id != GeneSet(down=("A",)).id
 
 
 def reversing_runner(jitter: float = 0.05) -> FakeRunner:
+    """Moves the signature the reversing way, with fixed-sign leading genes.
+
+    Low jitter gives runs that agree; high jitter shuffles in filler whose
+    sign is drawn per seed, so the runs disagree.
+    """
     return FakeRunner(
-        up_genes=DOWN, down_genes=UP, filler=FILLER, jitter=jitter, length=48
+        up_genes=DOWN + FILLER[:60],
+        down_genes=UP,
+        filler=FILLER[60:],
+        jitter=jitter,
+        length=48,
     )
 
 
-def test_loop_stops_early_once_it_separates_from_the_control():
-    control = run_until_settled(
-        FakeRunner(filler=FILLER, jitter=0.05, length=48), make_manifest()
-    )
-    runset = run_until_settled(
-        reversing_runner(), make_manifest(), control=control
-    )
-    assert runset.outcome == "separated"
+def flat_runner() -> FakeRunner:
+    """Filler only, every sign drawn per seed: runs that do not agree."""
+    return FakeRunner(filler=FILLER, jitter=0.05, length=48)
+
+
+def test_loop_stops_once_overlap_settles_and_calls_agreeing_runs_consistent():
+    runset = run_until_settled(reversing_runner(), make_manifest())
+    policy = make_manifest().stopping
+    history = runset.agreement.overlap_by_block
+
+    assert runset.outcome == "consistent"
+    assert runset.n < policy.max_runs
+    assert len(history) >= 2
+    assert abs(history[-1] - history[-2]) <= policy.overlap_tolerance
+    assert runset.agreement.overlap >= policy.overlap_min
+
+
+def test_loop_calls_disagreeing_runs_inconsistent_rather_than_sampling_more():
+    runset = run_until_settled(reversing_runner(jitter=4.0), make_manifest())
+    assert runset.outcome == "inconsistent"
     assert runset.n < make_manifest().stopping.max_runs
 
 
-def test_loop_calls_an_unstable_result_unstable_rather_than_sampling_more():
-    runset = run_until_settled(reversing_runner(jitter=4.0), make_manifest())
-    assert runset.outcome == "unstable"
+def test_loop_reports_exhausted_when_overlap_never_settles():
+    manifest = make_manifest(
+        stopping=StoppingPolicy(block_size=2, max_runs=8, overlap_tolerance=0.0)
+    )
+    runset = run_until_settled(reversing_runner(jitter=4.0), manifest)
+    assert runset.outcome == "exhausted"
+    assert runset.n == 8
+
+
+def test_no_scoring_parameter_can_move_the_stopping_rule():
+    """The point of reading J: the ramp and weight that flip R are not in it."""
+    from cell_lab import ScoringSpec
+
+    outcomes = set()
+    for scoring in (
+        ScoringSpec(),
+        ScoringSpec(weight=0.0),
+        ScoringSpec(ramp="exponential", half_life=0.1),
+    ):
+        runset = run_until_settled(reversing_runner(), make_manifest(scoring=scoring))
+        outcomes.add((runset.outcome, runset.n, runset.agreement.overlap_by_block))
+    assert len(outcomes) == 1
+
+
+def test_a_screen_with_no_signature_still_settles():
+    from cell_lab import Screen
+
+    screen = Screen.ad_hoc(
+        "bare prompt", stopping=StoppingPolicy(block_size=2, max_runs=8)
+    )
+    runset = run_until_settled(reversing_runner(), screen)
+    assert runset.outcome == "consistent"
+    assert runset.spread is None
 
 
 def test_every_run_is_kept():
@@ -233,8 +317,19 @@ def test_every_run_is_kept():
     assert runset.n >= 4
 
 
-def test_result_is_judged_against_the_hypothesis_declared_up_front():
+def _scored(runset):
+    s = runset.screen
+    runset.spread = summarize(runset.predictions, s.up, s.down, scoring=s.scoring)
+    return runset
+
+
+def test_without_experimental_scoring_the_hypothesis_is_undecided():
     runset = run_until_settled(reversing_runner(), make_manifest())
+    assert declared_outcome(runset) == "undecided"
+
+
+def test_result_is_judged_against_the_hypothesis_declared_up_front():
+    runset = _scored(run_until_settled(reversing_runner(), make_manifest()))
     assert declared_outcome(runset) == "supported"
 
     predicted_nothing = make_manifest(
@@ -245,7 +340,7 @@ def test_result_is_judged_against_the_hypothesis_declared_up_front():
             threshold=0.2,
         )
     )
-    runset = run_until_settled(reversing_runner(), predicted_nothing)
+    runset = _scored(run_until_settled(reversing_runner(), predicted_nothing))
     assert declared_outcome(runset) == "refuted"
 
 

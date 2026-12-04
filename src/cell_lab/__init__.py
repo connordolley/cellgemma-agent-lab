@@ -3,9 +3,10 @@
 Public API. Everything a caller needs is re-exported here.
 """
 
+from .agreement import Agreement, GeneSet, consensus, jaccard, mean_pairwise_overlap
 from .dialects import Dialect, available_dialects, get_dialect, register_dialect
 from .doctor import diagnose
-from .loop import RunSet, draw, declared_outcome, run_until_settled, verdict
+from .loop import OUTCOMES, RunSet, draw, declared_outcome, run_until_settled, verdict
 from .manifest import (
     CellContext,
     DecodingSpec,
@@ -17,6 +18,7 @@ from .manifest import (
     ModelSpec,
     Perturbation,
     RunnerSpec,
+    ScoringSpec,
     StoppingPolicy,
 )
 from .parse import ParseError, Prediction, parse_prediction
@@ -27,11 +29,16 @@ from .scaffold import control_for, file_sha256, scaffold
 from .schemas import ALL as SCHEMAS
 from .screen import Screen, as_screen
 from .service import Result, evaluate, probe, reproduce, validate
-from .score import Spread, enrichment_score, jaccard, reversal_score, summarize
+from .score import Spread, enrichment_score, reversal_score, summarize
 
 __version__ = "0.1.0"
 
 __all__ = [
+    "Agreement",
+    "GeneSet",
+    "OUTCOMES",
+    "consensus",
+    "mean_pairwise_overlap",
     "CellContext",
     "Claim",
     "DecodingSpec",
@@ -52,6 +59,7 @@ __all__ = [
     "SCHEMAS",
     "Screen",
     "Spread",
+    "ScoringSpec",
     "StoppingPolicy",
     "as_screen",
     "available_dialects",

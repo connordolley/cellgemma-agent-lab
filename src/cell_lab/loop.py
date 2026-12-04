@@ -1,7 +1,19 @@
-"""The sampling loop: draw runs in blocks until the result settles or clearly won't.
+"""The sampling loop: draw runs in blocks until run-to-run overlap stops moving.
 
 Runs on a ``Screen``; a ``Manifest`` converts to one automatically. Every run is
 kept, including the ones before the loop stopped.
+
+The loop reads one number, J, the mean pairwise Jaccard overlap of the runs'
+signed top-k genes. It has no scoring parameter in it, so nothing in the
+decision to stop, or in the outcome, can be moved by how R is computed.
+
+Outcomes:
+
+- ``consistent``: J settled at or above ``stopping.overlap_min``.
+- ``inconsistent``: J settled below it. A fact about the model in this
+  context; drawing more samples is not the remedy.
+- ``exhausted``: J was still moving when the run budget ran out, or there
+  were never two usable runs to compare.
 """
 
 from __future__ import annotations
@@ -12,10 +24,14 @@ from typing import Callable
 from .manifest import Manifest
 from .parse import ParseError, Prediction
 from .runners.base import Completion, Runner
-from .score import Spread, mean_pairwise_top_overlap, separated_from, summarize
+from .agreement import Agreement, measure
+from .score import Spread
 from .screen import Screen, as_screen
 
 Outcome = str
+
+#: Every outcome a run set can end in.
+OUTCOMES = ("consistent", "inconsistent", "exhausted")
 
 
 @dataclass
@@ -26,6 +42,8 @@ class RunSet:
     completions: list[Completion] = field(default_factory=list)
     predictions: list[Prediction] = field(default_factory=list)
     parse_failures: list[str] = field(default_factory=list)
+    agreement: Agreement | None = None
+    #: R across the runs, only under experimental scoring. Never decides anything.
     spread: Spread | None = None
     outcome: Outcome = "exhausted"
 
@@ -80,26 +98,25 @@ def run_until_settled(
     runner: Runner,
     target: Screen | Manifest,
     *,
-    control: RunSet | Spread | None = None,
     vocabulary: set[str] | None = None,
     on_block: Callable[[RunSet], None] | None = None,
 ) -> RunSet:
-    """Sample in blocks until the result settles or the budget runs out.
+    """Sample in blocks until J settles or the budget runs out.
 
-    "separated" means the band cleared the control and the runs agree, so more
-    samples would not change the decision. "unstable" means the runs disagree
-    badly enough that more of them is the wrong remedy.
-
-    An unscored screen, with no signature, runs its budget and reports
-    "unscored". There is nothing to settle, which is the right answer when the
-    point was to look at the output rather than to test anything.
+    After each block that adds a usable run, J is recomputed over every run so
+    far. Once at least ``min_blocks_before_stopping`` blocks are drawn and J
+    has moved by no more than ``overlap_tolerance`` since the previous block,
+    the loop stops and calls the runs consistent or inconsistent against
+    ``overlap_min``. A signature is not needed: agreement reads only the
+    model's own output.
     """
     screen = as_screen(target)
     policy = screen.stopping
-    control_spread = control.spread if isinstance(control, RunSet) else control
 
     runset = RunSet(screen=screen)
     drawn = 0
+    history: list[float] = []
+    counted = 0
 
     while drawn < policy.max_runs:
         block = min(policy.block_size, policy.max_runs - drawn)
@@ -113,75 +130,56 @@ def run_until_settled(
         )
         drawn += block
 
-        if not runset.predictions:
-            continue
-
-        if not screen.is_scored:
+        if runset.n < 2 or runset.n == counted:
             if on_block is not None:
                 on_block(runset)
             continue
+        counted = runset.n
 
-        runset.spread = summarize(
+        runset.agreement = measure(
             runset.predictions,
-            screen.up,
-            screen.down,
             top_k=policy.top_k,
-            iqr_max=policy.stable_iqr_max,
-            overlap_min=policy.stable_overlap_min,
+            overlap_min=policy.overlap_min,
+            overlap_tolerance=policy.overlap_tolerance,
+            history=history,
         )
+        history = list(runset.agreement.overlap_by_block)
         if on_block is not None:
             on_block(runset)
 
         if drawn < policy.min_blocks_before_stopping * policy.block_size:
             continue
-
-        if not runset.spread.is_stable:
-            runset.outcome = "unstable"
+        if runset.agreement.settled:
+            runset.outcome = (
+                "consistent" if runset.agreement.consistent else "inconsistent"
+            )
             return runset
-        if control_spread is not None:
-            if separated_from(runset.spread, control_spread):
-                runset.outcome = "separated"
-                return runset
-            if separated_from(control_spread, runset.spread) or _overlaps(
-                runset.spread, control_spread
-            ):
-                runset.outcome = "null"
-                return runset
 
-    if not screen.is_scored:
-        runset.outcome = "unscored"
-    elif runset.spread is not None and not runset.spread.is_stable:
-        runset.outcome = "unstable"
+    runset.outcome = "exhausted"
     return runset
-
-
-def _overlaps(a: Spread, b: Spread) -> bool:
-    """Whether two interquartile bands sit on top of each other."""
-    a_low, a_high = a.median - a.iqr / 2, a.median + a.iqr / 2
-    b_low, b_high = b.median - b.iqr / 2, b.median + b.iqr / 2
-    return a_low <= b_high and b_low <= a_high
 
 
 def verdict(runset: RunSet, control: RunSet | None = None) -> str:
     """One line a human or an agent can act on."""
     if not runset.predictions:
-        return "no usable runs: every sample failed to parse"
+        return "exhausted: no usable runs, every sample failed to parse"
 
-    if runset.spread is None:
-        overlap = mean_pairwise_top_overlap(runset.predictions)
-        genes = sum(len(p) for p in runset.predictions) / len(runset.predictions)
+    a = runset.agreement
+    if a is None:
         return (
-            f"unscored: {len(runset.predictions)} runs, {genes:.0f} genes each on "
-            f"average, top-gene overlap {overlap:.2f}; no signature to score against"
+            f"{runset.outcome}: {runset.n} usable run(s), too few to measure "
+            "run-to-run overlap"
         )
 
-    s = runset.spread
     head = (
-        f"{runset.outcome}: R median {s.median:+.3f}, IQR {s.iqr:.3f}, "
-        f"gene overlap {s.gene_overlap:.2f} over {s.n} runs"
+        f"{runset.outcome}: run-to-run overlap J {a.overlap:.2f} over {a.n} runs "
+        f"(settle within {a.overlap_tolerance:.2f}, consistent at "
+        f"{a.overlap_min:.2f}); consensus set of {len(a.gene_set)} genes"
     )
-    if control is not None and control.spread is not None:
-        head += f"; control median {control.spread.median:+.3f}"
+    if control is not None and control.agreement is not None:
+        head += f"; control J {control.agreement.overlap:.2f}"
+    if runset.spread is not None:
+        head += f"; experimental R median {runset.spread.median:+.3f}"
     if runset.parse_failures:
         head += f"; {len(runset.parse_failures)} run(s) failed to parse"
     return head
@@ -190,10 +188,10 @@ def verdict(runset: RunSet, control: RunSet | None = None) -> str:
 def declared_outcome(runset: RunSet) -> str:
     """Compare what happened against what the manifest predicted beforehand.
 
-    This is the point of recording the hypothesis in a manifest: the record
-    shows whether the result matched the prediction made before the model ran.
-    A run with no manifest has nothing to be judged against, which is reported
-    as "undeclared" rather than quietly passing.
+    The hypothesis's direction and threshold are stated in terms of R, so they
+    can be judged only under experimental scoring. Without it the answer is
+    "undecided", which is true, rather than a verdict borrowed from a number
+    that was not computed. A run with no manifest is "undeclared".
     """
     manifest = runset.manifest
     if manifest is None:

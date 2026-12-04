@@ -8,13 +8,61 @@ from __future__ import annotations
 
 from typing import Any
 
+_GENE_SET = {
+    "type": "object",
+    "required": ["id", "sha256", "up", "down"],
+    "description": (
+        "Signed genes in the top k of a strict majority of runs, ordered by "
+        "mean position. id is GENESET: plus the first 16 characters of sha256."
+    ),
+    "properties": {
+        "id": {"type": "string"},
+        "sha256": {"type": "string"},
+        "up": {"type": "array", "items": {"type": "string"}},
+        "down": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+_EXPERIMENTAL_SCORING = {
+    "description": (
+        "EXPERIMENTAL, opt-in. The reversal score R across the runs. Its sign "
+        "can depend on scored_with (docs/scoring-sensitivity.md). It decides "
+        "nothing: not the outcome, not when sampling stopped, not the claim. "
+        "Null unless experimental scoring was requested."
+    ),
+    "oneOf": [
+        {"type": "null"},
+        {
+            "type": "object",
+            "required": ["n", "median", "iqr", "scored_with"],
+            "properties": {
+                "n": {"type": "integer"},
+                "median": {"type": "number"},
+                "iqr": {"type": "number"},
+                "low": {"type": "number"},
+                "high": {"type": "number"},
+                "scored_with": {
+                    "type": "object",
+                    "properties": {
+                        "weight": {"type": "number", "minimum": 0},
+                        "ramp": {"enum": ["linear", "exponential"]},
+                        "half_life": {"type": "number", "minimum": 0},
+                    },
+                },
+            },
+        },
+    ],
+}
+
+OUTCOMES = ["consistent", "inconsistent", "exhausted"]
+
 RESULT_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "cellgemma-agent-lab/result/1",
+    "$id": "cellgemma-agent-lab/result/2",
     "title": "CellGemma Agent Lab evaluation result",
     "description": (
-        "What one evaluated manifest produced. An unconvincing result is still "
-        "a valid result: read outcome and warnings, not just the median."
+        "What one evaluated manifest produced. An inconsistent or exhausted "
+        "result is still a valid result: read outcome and warnings."
     ),
     "type": "object",
     "required": [
@@ -23,24 +71,25 @@ RESULT_SCHEMA: dict[str, Any] = {
         "outcome",
         "n_runs",
         "reproducible",
-        "spread",
+        "agreement",
         "warnings",
         "claims",
     ],
     "properties": {
-        "schema": {"const": "cellgemma-agent-lab/result/1"},
+        "schema": {"const": "cellgemma-agent-lab/result/2"},
         "run_set_id": {"type": "string"},
         "manifest_sha256": {
             "type": "string",
             "description": "Identifies the exact inputs. Empty for a probe.",
         },
         "outcome": {
-            "enum": ["separated", "null", "unstable", "exhausted", "unscored"],
+            "enum": OUTCOMES,
             "description": (
-                "separated: cleared its control. null: did not. unstable: the "
-                "runs disagreed with each other, which is a fact about the "
-                "context. exhausted: the run budget ran out undecided. "
-                "unscored: no signature, so nothing to settle."
+                "Read from run-to-run overlap J alone. consistent: J settled "
+                "at or above stopping.overlap_min. inconsistent: J settled "
+                "below it, a fact about the model in this context. exhausted: "
+                "J was still moving when the run budget ran out, or there "
+                "were never two usable runs. A probe is always exhausted."
             ),
         },
         "verdict": {"type": "string", "description": "One line for a human."},
@@ -53,31 +102,42 @@ RESULT_SCHEMA: dict[str, Any] = {
             "enum": ["supported", "refuted", "undecided", "undeclared"],
             "description": (
                 "Compares the result with the hypothesis recorded before the "
-                "model ran."
+                "model ran. The hypothesis is stated in terms of R, so this "
+                "is undecided unless experimental scoring was requested."
             ),
         },
-        "spread": {
-            "description": "Null when there was no signature to score against.",
+        "agreement": {
+            "description": "Null when fewer than two runs parsed.",
             "oneOf": [
                 {"type": "null"},
                 {
                     "type": "object",
-                    "required": ["median", "iqr", "gene_overlap", "is_stable"],
+                    "required": ["n", "overlap", "overlap_by_block", "gene_set"],
                     "properties": {
-                        "median": {"type": "number"},
-                        "iqr": {"type": "number"},
-                        "low": {"type": "number"},
-                        "high": {"type": "number"},
-                        "gene_overlap": {"type": "number"},
-                        "is_stable": {"type": "boolean"},
+                        "n": {"type": "integer"},
+                        "overlap": {
+                            "type": "number",
+                            "description": (
+                                "J: mean pairwise Jaccard overlap of the "
+                                "runs' signed top-k genes."
+                            ),
+                        },
+                        "overlap_by_block": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "description": "J after each block, in order.",
+                        },
+                        "settled": {"type": "boolean"},
+                        "gene_set": _GENE_SET,
                         "judged_by": {
                             "type": "object",
-                            "description": "The thresholds this was judged by.",
+                            "description": "top_k, overlap_min, overlap_tolerance.",
                         },
                     },
                 },
             ],
         },
+        "experimental_scoring": _EXPERIMENTAL_SCORING,
         "control": {"type": ["object", "null"]},
         "backend": {"type": "object"},
         "parse_failures": {"type": "array", "items": {"type": "string"}},
@@ -87,59 +147,71 @@ RESULT_SCHEMA: dict[str, Any] = {
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "The things that argue against the headline number. A consumer "
-                "that ignores this is reading the result wrong."
+                "The things that argue against the headline. A consumer that "
+                "ignores this is reading the result wrong."
             ),
         },
-        "claims": {"type": "array", "items": {"$ref": "cellgemma-agent-lab/claim/1"}},
+        "claims": {"type": "array", "items": {"$ref": "cellgemma-agent-lab/claim/2"}},
     },
 }
 
 CLAIM_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "cellgemma-agent-lab/claim/1",
+    "$id": "cellgemma-agent-lab/claim/2",
     "title": "CellGemma Agent Lab provenance claim",
     "description": (
-        "One typed edge with its evidence, for ingestion into a knowledge "
-        "graph. Every evaluated manifest emits exactly one, including the ones "
-        "that found nothing: a graph that stores only hits is a biased record "
-        "of what was tried."
+        "One typed edge for ingestion into a knowledge graph: model M, "
+        "revision R, predicts gene set G for perturbation P in context C, "
+        "with run-to-run overlap J, under manifest hash H. Every evaluated "
+        "manifest emits exactly one, whatever its outcome. It carries no "
+        "reversal score, disease or confidence grade."
     ),
     "type": "object",
-    "required": ["schema", "subject", "predicate", "object", "evidence", "confidence"],
+    "required": [
+        "schema",
+        "subject",
+        "predicate",
+        "object",
+        "model",
+        "model_revision",
+        "context",
+        "gene_set",
+        "overlap",
+        "n",
+        "outcome",
+        "manifest_sha256",
+        "evidence",
+    ],
     "properties": {
-        "schema": {"const": "cellgemma-agent-lab/claim/1"},
+        "schema": {"const": "cellgemma-agent-lab/claim/2"},
         "subject": {
             "type": "string",
-            "description": "INCHIKEY:, SMILES:, GENE: or PERTURBATION: prefixed.",
+            "description": "P. INCHIKEY:, SMILES:, GENE: or PERTURBATION: prefixed.",
         },
         "subject_label": {"type": "string"},
         "predicate": {
-            "enum": [
-                "predicted_reverses_signature_of",
-                "predicted_no_effect_on",
-                "predicted_agreement_with",
-                "unstable_in_context",
-            ],
+            "enum": ["predicted_gene_set_in_context"],
             "description": (
-                "No predicate asserts treatment. These are statements about a "
-                "transcriptional prediction in one cell context."
+                "A statement about model output in one cell context. No "
+                "predicate asserts treatment or an effect on disease."
             ),
         },
         "predicate_means": {"type": "string"},
-        "object": {"type": "string", "description": "Disease id, Mondo where known."},
-        "object_label": {"type": "string"},
-        "context": {"type": "string", "description": "The cell context."},
-        "value": {"type": ["number", "null"], "description": "Median reversal score."},
-        "spread": {"type": ["number", "null"], "description": "Interquartile range."},
-        "n": {"type": "integer"},
-        "confidence": {
-            "enum": ["none", "low", "moderate"],
-            "description": (
-                "Nothing earns 'high'. A single in-silico screen is a reason to "
-                "run an experiment, not a reason to believe one."
-            ),
+        "object": {"type": "string", "description": "G's id, GENESET: prefixed."},
+        "model": {"type": "string", "description": "M, the model repo."},
+        "model_revision": {
+            "type": "string",
+            "description": "R, the pinned revision. Empty if the manifest left it unpinned.",
         },
+        "context": {"type": "string", "description": "C, the cell context."},
+        "gene_set": _GENE_SET,
+        "overlap": {
+            "type": ["number", "null"],
+            "description": "J. Null when fewer than two runs parsed.",
+        },
+        "n": {"type": "integer"},
+        "outcome": {"enum": OUTCOMES},
+        "manifest_sha256": {"type": "string", "description": "H."},
         "caveats": {"type": "array", "items": {"type": "string"}},
         "evidence": {
             "type": "object",
@@ -167,8 +239,7 @@ PROGRESS_SCHEMA: dict[str, Any] = {
         "event": {"enum": ["started", "block", "control_done", "finished"]},
         "run_set_id": {"type": "string"},
         "n_runs": {"type": "integer"},
-        "median": {"type": ["number", "null"]},
-        "iqr": {"type": ["number", "null"]},
+        "overlap": {"type": ["number", "null"]},
         "outcome": {"type": ["string", "null"]},
     },
 }

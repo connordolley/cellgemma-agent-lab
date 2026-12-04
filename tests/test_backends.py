@@ -143,10 +143,13 @@ def test_evaluate_works_end_to_end_against_a_remote_server(server):
     manifest = make_manifest(
         runner=RunnerSpec(backend="http_api", endpoint=server)
     )
-    result = evaluate(manifest, HTTPAPIRunner(url=server))
+    result = evaluate(
+        manifest, HTTPAPIRunner(url=server), experimental_scoring=True
+    )
 
     assert result.n_runs > 0
     assert result.backend["mode"] == "remote"
+    assert result.agreement is not None
     assert result.spread.median > 0.5
     json.dumps(result.to_dict())
 

@@ -10,22 +10,22 @@ import sys
 from pathlib import Path
 
 
-from cell_lab import Hypothesis, Perturbation, evaluate, probe
+import pytest
+
+from cell_lab import evaluate, probe
 from cell_lab.provenance import PREDICATES, result_sha256
 from cell_lab.schemas import ALL as SCHEMAS
 
-from test_core import DOWN, FILLER, UP, cli_env, make_manifest
+from test_core import (
+    DOWN,
+    FILLER,
+    UP,
+    cli_env,
+    flat_runner,
+    make_manifest,
+    reversing_runner,
+)
 from cell_lab.runners.fake import FakeRunner
-
-def reversing_runner(jitter: float = 0.05) -> FakeRunner:
-    return FakeRunner(
-        up_genes=DOWN, down_genes=UP, filler=FILLER, jitter=jitter, length=48
-    )
-
-
-def flat_runner() -> FakeRunner:
-    return FakeRunner(filler=FILLER, jitter=0.05, length=48)
-
 
 def test_the_python_api_needs_no_cli_and_no_files():
     result = evaluate(make_manifest(), reversing_runner())
@@ -40,24 +40,45 @@ def test_every_evaluation_emits_exactly_one_claim():
         assert len(result.claims) == 1
 
 
-def test_a_null_result_still_emits_a_claim():
-    """A graph that stores only hits is a biased record of what was tried."""
+def test_an_inconsistent_result_still_emits_a_claim():
+    """A graph that stores only the tidy results is a biased record of what was tried."""
     result = evaluate(make_manifest(), flat_runner())
     claim = result.claims[0]
-    assert claim["predicate"] in {"predicted_no_effect_on", "unstable_in_context"}
+    assert claim["outcome"] == "inconsistent"
     assert claim["n"] > 0
+    assert claim["overlap"] < make_manifest().stopping.overlap_min
 
 
-def test_an_unstable_result_says_so_in_the_predicate():
-    result = evaluate(make_manifest(), reversing_runner(jitter=4.0))
-    assert result.claims[0]["predicate"] == "unstable_in_context"
+def test_a_claim_states_model_revision_gene_set_perturbation_context_overlap_hash():
+    manifest = make_manifest()
+    result = evaluate(manifest, reversing_runner())
+    claim = result.claims[0]
+
+    assert claim["model"] == manifest.model.repo
+    assert claim["model_revision"] == manifest.model.revision
+    assert claim["subject"] == "SMILES:CCO"
+    assert claim["context"] == manifest.cell_context.name
+    assert claim["object"] == claim["gene_set"]["id"]
+    assert claim["object"] == result.agreement.gene_set.id
+    assert claim["overlap"] == pytest.approx(result.agreement.overlap, abs=1e-4)
+    assert claim["manifest_sha256"] == manifest.sha256()
+    assert claim["outcome"] == result.outcome
+
+
+def test_a_claim_carries_no_score_disease_or_confidence_grade():
+    claim = evaluate(
+        make_manifest(), reversing_runner(), experimental_scoring=True
+    ).claims[0]
+    for absent in ("value", "spread", "confidence", "object_label"):
+        assert absent not in claim
+    assert not any(c.startswith("experimental scoring") for c in claim["caveats"])
 
 
 def test_no_predicate_asserts_treatment():
     for name, meaning in PREDICATES.items():
-        assert "predicted" in name or "unstable" in name
+        assert "predicted" in name
+        assert "treat" not in name and "revers" not in name
         assert meaning.strip()
-    assert not any(name.startswith("treats") for name in PREDICATES)
 
 
 def test_a_claim_carries_its_evidence_and_the_prior_declaration():
@@ -74,18 +95,6 @@ def test_a_claim_carries_its_evidence_and_the_prior_declaration():
         "undecided",
         "undeclared",
     }
-
-
-def test_nothing_ever_reaches_high_confidence():
-    best = evaluate(
-        make_manifest(),
-        reversing_runner(),
-        control=make_manifest(
-            perturbation=Perturbation(kind="small_molecule", description="Compound inert", smiles="C"),
-            hypothesis=Hypothesis(statement="control", refutation="moves"),
-        ),
-    )
-    assert best.claims[0]["confidence"] in {"none", "low", "moderate"}
 
 
 def test_caveats_always_include_the_in_silico_framing():
@@ -151,7 +160,7 @@ def test_a_real_claim_satisfies_the_required_fields_of_its_schema():
     for field in SCHEMAS["claim"]["required"]:
         assert field in claim, field
     assert claim["predicate"] in SCHEMAS["claim"]["properties"]["predicate"]["enum"]
-    assert claim["confidence"] in SCHEMAS["claim"]["properties"]["confidence"]["enum"]
+    assert claim["outcome"] in SCHEMAS["claim"]["properties"]["outcome"]["enum"]
 
 
 def _run(*args: str) -> subprocess.CompletedProcess:
@@ -167,7 +176,7 @@ def _run(*args: str) -> subprocess.CompletedProcess:
 def test_schema_verb_prints_the_contracts():
     proc = _run("schema", "claim")
     assert proc.returncode == 0
-    assert json.loads(proc.stdout)["$id"] == "cellgemma-agent-lab/claim/1"
+    assert json.loads(proc.stdout)["$id"] == "cellgemma-agent-lab/claim/2"
 
 
 def test_progress_jsonl_is_parseable_and_never_touches_stdout(tmp_path):
@@ -183,7 +192,9 @@ def test_progress_jsonl_is_parseable_and_never_touches_stdout(tmp_path):
     assert {e["event"] for e in events} >= {"started", "block", "finished"}
     assert all(e["schema"] == "cellgemma-agent-lab/progress/1" for e in events)
 
-    assert json.loads(proc.stdout)["schema"] == "cellgemma-agent-lab/result/1"
+    assert json.loads(proc.stdout)["schema"] == "cellgemma-agent-lab/result/2"
+    blocks = [e for e in events if e["event"] == "block"]
+    assert all("overlap" in e for e in blocks)
 
 
 def test_progress_can_be_silenced_entirely(tmp_path):

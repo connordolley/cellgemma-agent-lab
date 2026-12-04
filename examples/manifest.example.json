@@ -1086,7 +1086,7 @@
   },
   "hypothesis": {
     "expected_direction": "reversal",
-    "refutation": "Median reversal score does not clear the control band, or the runs disagree (IQR > 0.15, top-gene overlap < 0.40).",
+    "refutation": "Median reversal score does not clear the control band, or the runs disagree (run-to-run overlap settles below 0.40).",
     "statement": "Metformin reverses the inflammatory signature in this fibroblast context.",
     "threshold": 0.2
   },
@@ -1102,8 +1102,6 @@
     ]
   },
   "model": {
-    "decoder": "decoders/tahoe",
-    "decoder_sha256": "",
     "repo": "google/cellgemma-e4b",
     "revision": "REPLACE_WITH_HF_REVISION_SHA"
   },
@@ -1124,13 +1122,18 @@
     "library_versions": {},
     "quantization": "q4_k_m"
   },
-  "schema": "cellgemma-agent-lab/manifest/5",
+  "schema": "cellgemma-agent-lab/manifest/7",
+  "scoring": {
+    "half_life": 0.0,
+    "ramp": "linear",
+    "weight": 1.0
+  },
   "stopping": {
     "block_size": 4,
     "max_runs": 16,
     "min_blocks_before_stopping": 2,
-    "stable_iqr_max": 0.15,
-    "stable_overlap_min": 0.4,
+    "overlap_min": 0.4,
+    "overlap_tolerance": 0.05,
     "top_k": 100
   }
 }

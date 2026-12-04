@@ -192,9 +192,9 @@ def scaffold(
                 + (f" in {cell_type}." if cell_type else ".")
             ),
             refutation=(
-                "The median reversal score does not clear the control band, or "
-                "the runs disagree with each other beyond the declared "
-                "stability thresholds."
+                "The runs disagree with each other (run-to-run overlap settles "
+                "below stopping.overlap_min), or, under experimental scoring, "
+                "the median reversal score does not clear the threshold."
             ),
             expected_direction="reversal",
         ),

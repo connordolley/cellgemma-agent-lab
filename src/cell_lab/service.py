@@ -5,6 +5,10 @@ manifest and what to do with the result. This module owns execution and
 evaluation: run the manifest the declared number of times, parse and rescore
 every output, judge stability, and return a result plus a reproducible record.
 It makes no scientific judgements and holds no state between calls.
+
+The outcome is read from run-to-run overlap alone. The reversal score is
+experimental and opt-in (``experimental_scoring=True``): it is reported beside
+the result and never decides anything. See docs/scoring-sensitivity.md.
 """
 
 from __future__ import annotations
@@ -13,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .agreement import Agreement, jaccard, measure
 from .dialects import describe as describe_dialect
 from .loop import RunSet, declared_outcome, run_until_settled, verdict
 from .manifest import DecodingSpec, Manifest, ManifestError, StoppingPolicy
@@ -20,7 +25,7 @@ from .prompt import build_prompt, dialect_for
 from .runners.base import Runner
 from .runners.factory import describe_config
 from .scaffold import is_placeholder_preamble
-from .score import Spread, reversal_score
+from .score import Spread, reversal_score, summarize
 from .screen import Screen
 
 
@@ -29,18 +34,21 @@ class Result:
     """What the agent gets back. JSON-serializable, and complete.
 
     Everything the agent needs to decide its next step is here, including the
-    things that argue against the headline number: the spread, the gene
-    overlap, the parse failures, and whether the result matched the hypothesis
-    that was declared before the model ran.
+    things that argue against the headline: the run-to-run overlap and how it
+    moved, the consensus gene set, the parse failures, and the warnings.
+
+    ``spread`` is R across the runs, present only under experimental scoring
+    and serialized as ``experimental_scoring``.
     """
 
     run_set_id: str
     outcome: str
     verdict: str
-    spread: Spread | None
+    agreement: Agreement | None
     n_runs: int
     against_declared_hypothesis: str
     reproducible: bool
+    spread: Spread | None = None
     manifest_sha256: str = ""
     control: dict[str, Any] | None = None
     parse_failures: list[str] = field(default_factory=list)
@@ -52,9 +60,8 @@ class Result:
     claims: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        spread = self.spread
         return {
-            "schema": "cellgemma-agent-lab/result/1",
+            "schema": "cellgemma-agent-lab/result/2",
             "run_set_id": self.run_set_id,
             "manifest_sha256": self.manifest_sha256,
             "outcome": self.outcome,
@@ -62,20 +69,12 @@ class Result:
             "n_runs": self.n_runs,
             "reproducible": self.reproducible,
             "against_declared_hypothesis": self.against_declared_hypothesis,
-            "spread": None
-            if spread is None
-            else {
-                "median": spread.median,
-                "iqr": spread.iqr,
-                "low": spread.low,
-                "high": spread.high,
-                "gene_overlap": spread.gene_overlap,
-                "is_stable": spread.is_stable,
-                "judged_by": {
-                    "iqr_max": spread.iqr_max,
-                    "overlap_min": spread.overlap_min,
-                },
-            },
+            "agreement": None
+            if self.agreement is None
+            else self.agreement.to_dict(),
+            "experimental_scoring": None
+            if self.spread is None
+            else self.spread.to_dict(),
             "control": self.control,
             "parse_failures": self.parse_failures,
             "per_run": self.per_run,
@@ -102,8 +101,10 @@ def _per_run(runset: RunSet) -> list[dict[str, Any]]:
             "dropped_tokens": prediction.dropped,
             "out_of_vocab": list(prediction.out_of_vocab),
         }
-        if screen.is_scored:
-            row["reversal_score"] = reversal_score(prediction, screen.up, screen.down)
+        if runset.spread is not None:
+            row["reversal_score"] = reversal_score(
+                prediction, screen.up, screen.down, scoring=screen.scoring
+            )
         rows.append(row)
     return rows
 
@@ -118,10 +119,21 @@ def _warnings(runset: RunSet) -> list[str]:
             f"{len(runset.parse_failures)} of "
             f"{len(runset.completions)} runs failed to parse"
         )
-    if runset.spread is not None and not runset.spread.is_stable:
+    if runset.outcome == "inconsistent":
         out.append(
             "the runs disagree with each other: this is a fact about the "
-            "context, and drawing more samples is not the remedy"
+            "model in this context, and drawing more samples is not the remedy"
+        )
+    if runset.outcome == "exhausted" and runset.agreement is not None:
+        out.append(
+            "run-to-run overlap was still moving when the run budget ran out, "
+            "so the consensus gene set is provisional"
+        )
+    if runset.spread is not None:
+        out.append(
+            "experimental scoring is on: R depends on the scoring block's "
+            "weight and ramp and can change sign between settings "
+            "(docs/scoring-sensitivity.md). It decided nothing here"
         )
     if not screen.is_reproducible:
         out.append("no manifest: this result is exploratory and not citable")
@@ -146,8 +158,14 @@ def _warnings(runset: RunSet) -> list[str]:
                 "the preamble is the scaffold placeholder, not the trained "
                 "template: the model was not prompted in the format it learned"
             )
-    if screen.is_scored and runset.n and runset.n < 4:
-        out.append(f"only {runset.n} usable runs: too few to read a spread from")
+        if runset.spread is None:
+            out.append(
+                "the hypothesis's direction and threshold are stated in terms "
+                "of R, which only experimental scoring computes, so "
+                "against_declared_hypothesis is undecided"
+            )
+    if runset.n and runset.n < 4:
+        out.append(f"only {runset.n} usable runs: too few to read agreement from")
 
     mismatched = [
         c for c in runset.completions if c.extra.get("gene_list_mismatch")
@@ -169,7 +187,7 @@ def _warnings(runset: RunSet) -> list[str]:
         out.append(
             f"{len(truncated)} run(s) hit the {screen.decoding.max_new_tokens}-token "
             f"cap and {len(short)} produced fewer than {2 * top_k} genes, so the "
-            f"top-{top_k} the score reads may itself be cut short"
+            f"top-{top_k} that overlap compares may itself be cut short"
         )
     return out
 
@@ -183,12 +201,16 @@ def evaluate(
     record_dir: str | Path | None = None,
     on_exists: str = "refuse",
     on_block=None,
+    experimental_scoring: bool = False,
 ) -> Result:
-    """Run a manifest the declared number of times and score it.
+    """Run a manifest until run-to-run overlap settles, and record what came back.
 
     The manifest is the contract. The agent is responsible for producing a
     valid one, including the hypothesis and the refutation it declared before
     any model was called; this function refuses nothing and invents nothing.
+
+    ``experimental_scoring`` adds the reversal score beside the result, for
+    both arms. It changes no outcome, no stopping decision and no claim.
     """
     if record_dir is not None:
         from .record import check_destination
@@ -214,16 +236,26 @@ def evaluate(
     runset = run_until_settled(
         runner,
         manifest,
-        control=control_runset,
         vocabulary=vocabulary,
         on_block=on_block,
     )
+
+    if experimental_scoring:
+        for arm in (runset, control_runset):
+            if arm is not None and arm.predictions and arm.screen.is_scored:
+                arm.spread = summarize(
+                    arm.predictions,
+                    arm.screen.up,
+                    arm.screen.down,
+                    scoring=arm.screen.scoring,
+                )
 
     result = Result(
         run_set_id=manifest.run_set_id,
         manifest_sha256=manifest.sha256(),
         outcome=runset.outcome,
         verdict=verdict(runset, control_runset),
+        agreement=runset.agreement,
         spread=runset.spread,
         n_runs=runset.n,
         against_declared_hypothesis=declared_outcome(runset),
@@ -235,13 +267,14 @@ def evaluate(
         warnings=_warnings(runset),
     )
 
-    if control_runset is not None and control_runset.spread is not None:
-        result.control = {
-            "manifest_sha256": control.sha256(),
-            "median": control_runset.spread.median,
-            "iqr": control_runset.spread.iqr,
-            "n_runs": control_runset.n,
-        }
+    if experimental_scoring and not runset.screen.is_scored:
+        result.warnings.append(
+            "experimental scoring was requested but the manifest has no "
+            "disease signature, so there was nothing to score"
+        )
+
+    if control_runset is not None:
+        result.control = _control_summary(control, control_runset, runset)
 
     if record_dir is not None:
         from .record import write_record
@@ -273,6 +306,38 @@ def evaluate(
     return result
 
 
+def _control_summary(
+    control: Manifest, control_runset: RunSet, runset: RunSet
+) -> dict[str, Any]:
+    """The control arm, described in the same terms as the lead.
+
+    ``gene_set_jaccard_with_lead`` is the overlap of the two consensus sets:
+    how much of what the lead predicted, the control predicted too.
+    """
+    a, ca = runset.agreement, control_runset.agreement
+    out: dict[str, Any] = {
+        "manifest_sha256": control.sha256(),
+        "n_runs": control_runset.n,
+        "outcome": control_runset.outcome,
+        "overlap": None if ca is None else ca.overlap,
+        "gene_set": None if ca is None else ca.gene_set.to_dict(),
+        "gene_set_jaccard_with_lead": None
+        if a is None or ca is None
+        else _set_jaccard(a, ca),
+        "experimental_scoring": None
+        if control_runset.spread is None
+        else control_runset.spread.to_dict(),
+    }
+    return out
+
+
+def _set_jaccard(a: Agreement, b: Agreement) -> float:
+    def signed(g) -> list[str]:
+        return [f"+{x}" for x in g.up] + [f"-{x}" for x in g.down]
+
+    return jaccard(signed(a.gene_set), signed(b.gene_set))
+
+
 def probe(
     prompt: str,
     runner: Runner,
@@ -296,13 +361,23 @@ def probe(
         stopping=StoppingPolicy(block_size=n, max_runs=n),
     )
     runset = draw(runner, screen, count=n, vocabulary=vocabulary)
-    runset.outcome = "unscored"
+    if runset.n >= 2:
+        policy = screen.stopping
+        runset.agreement = measure(
+            runset.predictions,
+            top_k=policy.top_k,
+            overlap_min=policy.overlap_min,
+            overlap_tolerance=policy.overlap_tolerance,
+        )
+    # A probe draws a fixed count with no stopping rule, so it always ends
+    # with its budget spent.
+    runset.outcome = "exhausted"
 
     return Result(
         run_set_id=screen.id,
-        outcome="unscored",
+        outcome="exhausted",
         verdict=verdict(runset),
-        spread=None,
+        agreement=runset.agreement,
         n_runs=runset.n,
         against_declared_hypothesis="undeclared",
         reproducible=False,
@@ -321,6 +396,7 @@ def reproduce(
     vocabulary: set[str] | None = None,
     record_dir: str | Path | None = None,
     on_exists: str = "replay",
+    experimental_scoring: bool = False,
 ) -> dict[str, Any]:
     """Re-run the manifest inside an existing record and compare.
 
@@ -346,6 +422,7 @@ def reproduce(
         vocabulary=vocabulary,
         record_dir=record_dir,
         on_exists=on_exists,
+        experimental_scoring=experimental_scoring,
     )
 
     original: dict[str, Any] = {}
@@ -398,17 +475,41 @@ def reproduce(
             "comparison matches the original."
         )
 
-    original_spread = (original.get("spread") or {}) if original else {}
-    delta = None
+    original_agreement = (original.get("agreement") or {}) if original else {}
+    fresh_agreement = fresh.agreement
+    overlap_delta = None
+    gene_set_jaccard = None
+    if original_agreement and fresh_agreement is not None:
+        overlap_delta = abs(
+            fresh_agreement.overlap - original_agreement.get("overlap", 0.0)
+        )
+        recorded = original_agreement.get("gene_set") or {}
+        gene_set_jaccard = jaccard(
+            [f"+{g}" for g in recorded.get("up", ())]
+            + [f"-{g}" for g in recorded.get("down", ())],
+            [f"+{g}" for g in fresh_agreement.gene_set.up]
+            + [f"-{g}" for g in fresh_agreement.gene_set.down],
+        )
+
+    original_spread = (
+        (original.get("experimental_scoring") or {}) if original else {}
+    )
+    median_delta = None
     if original_spread and fresh.spread is not None:
-        delta = abs(fresh.spread.median - original_spread.get("median", 0.0))
+        median_delta = abs(fresh.spread.median - original_spread.get("median", 0.0))
 
     return {
         "schema": "cellgemma-agent-lab/reproduction/1",
         "manifest_sha256": manifest.sha256(),
+        "original_outcome": original.get("outcome") if original else None,
+        "fresh_outcome": fresh.outcome,
+        "original_overlap": original_agreement.get("overlap"),
+        "fresh_overlap": None if fresh_agreement is None else fresh_agreement.overlap,
+        "overlap_delta": overlap_delta,
+        "gene_set_jaccard": gene_set_jaccard,
         "original_median": original_spread.get("median"),
         "fresh_median": None if fresh.spread is None else fresh.spread.median,
-        "median_delta": delta,
+        "median_delta": median_delta,
         "original_environment": (original.get("environment") or {}),
         "fresh_environment": runner.describe(),
         "dialect": fresh.dialect,
@@ -420,8 +521,8 @@ def reproduce(
         "replay_path": fresh.record_path,
         "control_replayed": control is not None,
         "control_note": control_note,
-        "original_control_median": original_control.get("median"),
-        "fresh_control_median": (fresh.control or {}).get("median"),
+        "original_control_overlap": original_control.get("overlap"),
+        "fresh_control_overlap": (fresh.control or {}).get("overlap"),
         "note": (
             "Agreement is a tolerance band, not equality. Sampling and hardware "
             "differences move the last decimals even when nothing is wrong. With "
@@ -479,7 +580,7 @@ def validate(manifest: Manifest) -> dict[str, Any]:
         advisories.append(
             f"decoding.max_new_tokens={manifest.decoding.max_new_tokens} yields "
             f"about {expected_genes} genes, short of the {2 * top_k} that a "
-            f"top-{top_k} score reads. Raise it to about {needed}, or lower "
+            f"top-{top_k} overlap needs. Raise it to about {needed}, or lower "
             f"stopping.top_k. The model does not stop on its own, so this cap "
             f"alone decides the list length."
         )

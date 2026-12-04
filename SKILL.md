@@ -1,12 +1,13 @@
 ---
 name: cell-lab
-description: Run a CellGemma in-silico perturbation screen and get a scored, reproducible result. Use when asked to test whether a drug, CRISPR knockout or cytokine reverses a disease transcriptional signature, to check or reproduce someone else's screen, or to turn a literature lead into a quantitative prediction.
+description: Run a CellGemma in-silico perturbation screen repeatedly and get a reproducible record of which genes the model predicts, and how consistently. Use when asked what transcriptional change the model predicts for a drug, CRISPR knockout or cytokine in a cell context, to check or reproduce someone else's screen, or to turn a literature lead into a pinned, repeatable prediction.
 ---
 
 # CellGemma Agent Lab
 
-You do the reasoning. CellLab runs the model repeatedly, scores each run,
-checks whether the runs agree, and writes a record someone else can re-run.
+You do the reasoning. CellLab runs the model repeatedly until the runs'
+agreement stops changing, reports the gene set a majority of runs predicted,
+and writes a record someone else can re-run.
 
 Two interfaces, same behaviour: the `cLab` CLI (one JSON object on stdout,
 progress on stderr) or the MCP server (`cLab-mcp`). Use whichever is wired
@@ -27,9 +28,9 @@ testing the plumbing and nothing else.
 
 1. **Write the hypothesis and the refutation first.** `hypothesis.refutation`
    must name the result that would count against you. A manifest with an empty
-   one is rejected. This is not a formality: the stopping rule and the
-   stability thresholds are hashed into the manifest, so they cannot be moved
-   after you have seen the numbers.
+   one is rejected. This is not a formality: the stopping rule and its
+   thresholds are hashed into the manifest, so they cannot be moved after you
+   have seen the numbers.
 
 2. **Assemble the inputs.** You need a baseline (the top expressed genes in the
    cell type, most expressed first), a disease signature (genes up and down in
@@ -79,27 +80,47 @@ testing the plumbing and nothing else.
    cLab evaluate manifest.json --control control.json --record-dir records/
    ```
 
-   [evaluate_manifest] Always pass a control. Without one you cannot tell a
-   real effect from a score any input would have earned.
+   [evaluate_manifest] Pass a control. `control.gene_set_jaccard_with_lead`
+   says how much of the lead's predicted gene set the control predicted too;
+   a high value means the input you changed barely moved the prediction.
 
 ## Reading the result
 
-`outcome` is `separated` (cleared the control), `null` (did not), `unstable`
-(the runs disagreed), `exhausted` (hit the run cap without settling) or
-`unscored`.
+The loop samples in blocks and after each block computes J, the mean pairwise
+Jaccard overlap of the runs' signed top-k genes. It stops once J moves by no
+more than `stopping.overlap_tolerance` between blocks. `outcome` is:
 
-**Read `warnings` before the score, and repeat anything in it to the user.** It
-carries synthetic inputs, a placeholder preamble, runs that failed to parse,
+- `consistent`: J settled at or above `stopping.overlap_min`.
+- `inconsistent`: J settled below it.
+- `exhausted`: J was still moving when `max_runs` ran out.
+
+`agreement.gene_set` is G, the signed genes in the top k of a majority of
+runs. `agreement.overlap_by_block` shows the rule fire.
+
+**Read `warnings` first, and repeat anything in it to the user.** It carries
+synthetic inputs, a placeholder preamble, runs that failed to parse,
 disagreement between runs, outputs that hit the token cap, and a server whose
 gene lists contradict its own raw text.
 
-`unstable` is a finding about the cell context, not a reason to draw more
-samples. Do not raise `max_runs` and re-run to get a different answer; that is
-the thing the hashed stopping rule exists to prevent.
+`inconsistent` is a finding about the model in that context, not a reason to
+draw more samples. Do not raise `max_runs` and re-run to get a different
+answer; that is the thing the hashed stopping rule exists to prevent.
 
-A high reversal score means the model predicted a transcriptional direction in
-one cell context. It is not evidence of efficacy and not a treatment claim.
-Report it as a prediction, with the control alongside it.
+The claim says only that model M at revision R predicted gene set G for
+perturbation P in context C, with run-to-run overlap J, under manifest hash H.
+It does not say the perturbation treats or reverses anything. Do not
+paraphrase it into an efficacy statement.
+
+### Experimental scoring
+
+`--experimental-scoring` [`experimental_scoring: true`] adds the reversal
+score R against the manifest's disease signature, under
+`experimental_scoring`. It is off by default because R's sign can flip with
+its own weight and ramp parameters on real output
+(docs/scoring-sensitivity.md). It never sets the outcome, the stopping point
+or the claim. Only under it is `against_declared_hypothesis` anything but
+`undecided`. If you report R, report the `scored_with` block and the warning
+with it.
 
 ## Reproducing someone else's screen
 
@@ -114,10 +135,10 @@ experiments differ — quantization and token cap are part of the hash, so a
 
 Read what a replay does and does not test. The seed base is in the manifest, so
 on the same hardware a replay returns the same numbers exactly. That is
-evidence the harness is deterministic. It is not evidence the spread was a
-fluke, and it is not confirmation: the same seeds cannot move the spread. To
-test whether an unstable result holds, change the seed base, which changes the
-manifest and so the run set id.
+evidence the harness is deterministic, not confirmation: the same seeds cannot
+move J or G. `gene_set_jaccard` compares the replay's consensus set with the
+original's. To test whether an inconsistent result holds, change the seed
+base, which changes the manifest and so the run set id.
 
 A replay writes beside the record it replays, under `replays/<timestamp>/`,
 because the record directory is keyed on the manifest hash and a replay would
@@ -125,8 +146,8 @@ otherwise land on top of the original. `--on-exists refuse` stops instead;
 `--on-exists overwrite` replaces it, which is almost never what you want.
 
 You can check their arithmetic with no GPU at all: a record stores every raw
-model output, and the scores are recomputed from those rather than taken on
-trust.
+model output, and overlap, gene set and any experimental score are recomputed
+from those rather than taken on trust.
 
 ## Things not to do
 
@@ -135,5 +156,7 @@ trust.
   deliberate: a wrong wrapper means the model never sees its trained format.
 - Do not fill a baseline or signature from memory. Use a pinned atlas query or
   a real case-control comparison, and record its file hash.
-- Do not raise thresholds or run counts after seeing a score.
+- Do not raise thresholds or run counts after seeing a result.
+- Do not turn on experimental scoring after seeing a result and report R as
+  if it had been planned.
 - Do not describe a prediction as a finding, a treatment, or medical advice.

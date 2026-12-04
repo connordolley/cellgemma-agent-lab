@@ -169,10 +169,11 @@ def _tools() -> list[dict[str, Any]]:
         {
             "name": "evaluate_manifest",
             "description": (
-                "Run a manifest the declared number of times, score every run, "
-                "and return the outcome with its spread and warnings. Read "
-                "'warnings' before the score. The stopping rule comes from the "
-                "manifest, not from this call."
+                "Run a manifest in blocks until run-to-run overlap J settles, "
+                "and return the outcome (consistent, inconsistent or "
+                "exhausted), the consensus gene set, warnings and one typed "
+                "claim. Read 'warnings' first. The stopping rule comes from "
+                "the manifest, not from this call."
             ),
             "inputSchema": {
                 "type": "object",
@@ -188,6 +189,15 @@ def _tools() -> list[dict[str, Any]]:
                             "already exists; refuse by default"
                         ),
                     },
+                    "experimental_scoring": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "also report the reversal score R. Experimental: "
+                            "its sign can depend on its scoring parameters, "
+                            "so it never sets the outcome or the claim"
+                        ),
+                    },
                     "backend": {"type": "string", "enum": _BACKENDS},
                     "endpoint": {"type": "string"},
                 },
@@ -198,7 +208,7 @@ def _tools() -> list[dict[str, Any]]:
             "name": "probe_prompt",
             "description": (
                 "Send one raw prompt and show what came back. For debugging a "
-                "backend. Not scored, not recorded, not citable."
+                "backend. No stopping rule, not recorded, not citable."
             ),
             "inputSchema": {
                 "type": "object",
@@ -229,6 +239,15 @@ def _tools() -> list[dict[str, Any]]:
                             "a replay lands on the same hash-keyed path as the "
                             "record it replays; replay by default, which writes "
                             "beside it under replays/"
+                        ),
+                    },
+                    "experimental_scoring": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "also report the reversal score R. Experimental: "
+                            "its sign can depend on its scoring parameters, "
+                            "so it never sets the outcome or the claim"
                         ),
                     },
                     "backend": {"type": "string", "enum": _BACKENDS},
@@ -324,6 +343,7 @@ def _call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             control=control,
             record_dir=args.get("record_dir"),
             on_exists=args.get("on_exists", "refuse"),
+            experimental_scoring=bool(args.get("experimental_scoring", False)),
         )
         return result.to_dict()
 
@@ -340,6 +360,7 @@ def _call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             _runner_for(None, args),
             record_dir=args.get("record_dir"),
             on_exists=args.get("on_exists", "replay"),
+            experimental_scoring=bool(args.get("experimental_scoring", False)),
         )
 
     if name == "get_schema":

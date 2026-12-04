@@ -1,10 +1,16 @@
-"""Score whether the perturbation pushes the transcriptome against the disease.
+"""EXPERIMENTAL. Score whether the perturbation pushes the transcriptome against the disease.
 
     R = -(ES(U) - ES(D)) / 2
 
 where each ES is a weighted Kolmogorov-Smirnov statistic of that half of the
-signature against the ranking. R runs -1 to 1 and positive means reversal. The
-GPU supplies the ranking; everything here is arithmetic recomputed from it.
+signature against the ranking. R runs -1 to 1 and positive means reversal.
+
+Off by default, and opt-in only (``--experimental-scoring``, or
+``evaluate(..., experimental_scoring=True)``). On real CellGemma output the
+weight exponent and the ramp that turns emission order into magnitude can
+flip the sign of R; see docs/scoring-sensitivity.md. So R never decides when
+the loop stops, never sets the outcome and never appears in a claim. When
+asked for, it is reported beside the result as a number to look at.
 """
 
 from __future__ import annotations
@@ -13,6 +19,7 @@ import statistics
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
+from .manifest import ScoringSpec
 from .parse import Prediction
 
 
@@ -61,50 +68,27 @@ def reversal_score(
     up: Iterable[str],
     down: Iterable[str],
     *,
-    weight: float = 1.0,
+    scoring: ScoringSpec | None = None,
 ) -> float:
-    """R for one prediction against one disease signature."""
-    ranking = prediction.signed_ranking()
-    es_up = enrichment_score(ranking, up, weight=weight)
-    es_down = enrichment_score(ranking, down, weight=weight)
-    return -(es_up - es_down) / 2.0
+    """R for one prediction against one disease signature.
 
-
-def jaccard(a: Iterable[str], b: Iterable[str]) -> float:
-    sa, sb = {g.upper() for g in a}, {g.upper() for g in b}
-    if not sa and not sb:
-        return 1.0
-    union = sa | sb
-    return len(sa & sb) / len(union) if union else 0.0
-
-
-def mean_pairwise_top_overlap(predictions: Sequence[Prediction], k: int = 100) -> float:
-    """How much the runs agree on *which* genes moved, not just by how much.
-
-    A tight score with a low gene overlap means the model is landing on the same
-    number by different routes, which is a reason to distrust it.
+    ``scoring`` carries every free parameter; the default is the manifest
+    default, so a bare call and a default manifest agree.
     """
-    if len(predictions) < 2:
-        return 1.0
-    tops = [p.genes[:k] for p in predictions]
-    pairs = [
-        jaccard(tops[i], tops[j])
-        for i in range(len(tops))
-        for j in range(i + 1, len(tops))
-    ]
-    return sum(pairs) / len(pairs)
-
-
-STABLE_IQR_MAX = 0.15
-STABLE_OVERLAP_MIN = 0.40
+    scoring = scoring or ScoringSpec()
+    ranking = prediction.signed_ranking(
+        ramp=scoring.ramp, half_life=scoring.half_life
+    )
+    es_up = enrichment_score(ranking, up, weight=scoring.weight)
+    es_down = enrichment_score(ranking, down, weight=scoring.weight)
+    return -(es_up - es_down) / 2.0
 
 
 @dataclass(frozen=True)
 class Spread:
-    """What a set of runs of one manifest actually showed.
+    """R across the runs of one screen, and the scoring block it was computed with.
 
-    Carries the thresholds it was judged by, so a result read later cannot be
-    separated from the rule that called it stable.
+    Descriptive only. Nothing reads it to make a decision.
     """
 
     n: int
@@ -112,14 +96,21 @@ class Spread:
     iqr: float
     low: float
     high: float
-    gene_overlap: float
-    iqr_max: float = STABLE_IQR_MAX
-    overlap_min: float = STABLE_OVERLAP_MIN
+    scoring: ScoringSpec = ScoringSpec()
 
-    @property
-    def is_stable(self) -> bool:
-        """Whether the model committed to an answer at all."""
-        return self.iqr <= self.iqr_max and self.gene_overlap >= self.overlap_min
+    def to_dict(self) -> dict:
+        return {
+            "n": self.n,
+            "median": self.median,
+            "iqr": self.iqr,
+            "low": self.low,
+            "high": self.high,
+            "scored_with": {
+                "weight": self.scoring.weight,
+                "ramp": self.scoring.ramp,
+                "half_life": self.scoring.half_life,
+            },
+        }
 
 
 def summarize(
@@ -127,18 +118,16 @@ def summarize(
     up: Iterable[str],
     down: Iterable[str],
     *,
-    top_k: int = 100,
-    weight: float = 1.0,
-    iqr_max: float = STABLE_IQR_MAX,
-    overlap_min: float = STABLE_OVERLAP_MIN,
+    scoring: ScoringSpec | None = None,
 ) -> Spread:
-    """Reduce a set of runs to the three numbers the loop decides on."""
+    """R's median, interquartile range and extremes over a set of runs."""
     if not predictions:
         raise ValueError("summarize needs at least one prediction")
 
+    scoring = scoring or ScoringSpec()
     up, down = list(up), list(down)
     scores = sorted(
-        reversal_score(p, up, down, weight=weight) for p in predictions
+        reversal_score(p, up, down, scoring=scoring) for p in predictions
     )
     median = statistics.median(scores)
     if len(scores) >= 4:
@@ -153,18 +142,5 @@ def summarize(
         iqr=q3 - q1,
         low=scores[0],
         high=scores[-1],
-        gene_overlap=mean_pairwise_top_overlap(predictions, k=top_k),
-        iqr_max=iqr_max,
-        overlap_min=overlap_min,
+        scoring=scoring,
     )
-
-
-def separated_from(spread: Spread, control: Spread) -> bool:
-    """Whether the result has cleared its own local control.
-
-    Compares interquartile bands rather than medians, so a wide, uncommitted
-    result cannot pass on the strength of its midpoint alone.
-    """
-    lower_edge = spread.median - spread.iqr / 2
-    control_upper = control.median + control.iqr / 2
-    return lower_edge > control_upper

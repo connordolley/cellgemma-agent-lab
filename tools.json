@@ -177,7 +177,7 @@
     },
     {
       "name": "evaluate_manifest",
-      "description": "Run a manifest the declared number of times, score every run, and return the outcome with its spread and warnings. Read 'warnings' before the score. The stopping rule comes from the manifest, not from this call.",
+      "description": "Run a manifest in blocks until run-to-run overlap J settles, and return the outcome (consistent, inconsistent or exhausted), the consensus gene set, warnings and one typed claim. Read 'warnings' first. The stopping rule comes from the manifest, not from this call.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -199,6 +199,11 @@
             ],
             "description": "what to do when a record for this manifest hash already exists; refuse by default"
           },
+          "experimental_scoring": {
+            "type": "boolean",
+            "default": false,
+            "description": "also report the reversal score R. Experimental: its sign can depend on its scoring parameters, so it never sets the outcome or the claim"
+          },
           "backend": {
             "type": "string",
             "enum": [
@@ -219,7 +224,7 @@
     },
     {
       "name": "probe_prompt",
-      "description": "Send one raw prompt and show what came back. For debugging a backend. Not scored, not recorded, not citable.",
+      "description": "Send one raw prompt and show what came back. For debugging a backend. No stopping rule, not recorded, not citable.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -268,6 +273,11 @@
               "overwrite"
             ],
             "description": "a replay lands on the same hash-keyed path as the record it replays; replay by default, which writes beside it under replays/"
+          },
+          "experimental_scoring": {
+            "type": "boolean",
+            "default": false,
+            "description": "also report the reversal score R. Experimental: its sign can depend on its scoring parameters, so it never sets the outcome or the claim"
           },
           "backend": {
             "type": "string",

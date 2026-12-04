@@ -11,7 +11,7 @@ import hashlib
 from dataclasses import dataclass, field
 from typing import Iterable
 
-from .manifest import DecodingSpec, Manifest, StoppingPolicy
+from .manifest import DecodingSpec, Manifest, ScoringSpec, StoppingPolicy
 from .prompt import build_prompt, dialect_for
 
 
@@ -24,6 +24,7 @@ class Screen:
     down: tuple[str, ...] = ()
     decoding: DecodingSpec = field(default_factory=DecodingSpec)
     stopping: StoppingPolicy = field(default_factory=StoppingPolicy)
+    scoring: ScoringSpec = field(default_factory=ScoringSpec)
     label: str = ""
     manifest: Manifest | None = None
     #: The format the reply will be read with. Carried on the screen because
@@ -48,6 +49,7 @@ class Screen:
         down: Iterable[str] = (),
         decoding: DecodingSpec | None = None,
         stopping: StoppingPolicy | None = None,
+        scoring: ScoringSpec | None = None,
         label: str = "",
         dialect_id: str = "",
     ) -> Screen:
@@ -64,6 +66,7 @@ class Screen:
             down=tuple(down),
             decoding=decoding or DecodingSpec(),
             stopping=stopping or StoppingPolicy(),
+            scoring=scoring or ScoringSpec(),
             label=label or "ad hoc",
             dialect_id=dialect_id,
         )
@@ -77,6 +80,7 @@ class Screen:
             down=manifest.disease_signature.down,
             decoding=manifest.decoding,
             stopping=manifest.stopping,
+            scoring=manifest.scoring,
             label=manifest.hypothesis.statement,
             manifest=manifest,
             dialect_id=manifest.model.dialect,
@@ -103,7 +107,12 @@ class Screen:
         if self.manifest is not None:
             return self.manifest.run_set_id
         digest = hashlib.sha256(
-            (self.prompt + repr(self.decoding) + repr(self.stopping)).encode("utf-8")
+            (
+                self.prompt
+                + repr(self.decoding)
+                + repr(self.stopping)
+                + repr(self.scoring)
+            ).encode("utf-8")
         ).hexdigest()
         return "adhoc-" + digest[:10]
 

@@ -12,13 +12,16 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "cellgemma-agent-lab/manifest/5"
+SCHEMA_VERSION = "cellgemma-agent-lab/manifest/7"
 
 #: Perturbation kinds the prompt builder knows how to describe.
 KINDS = ("small_molecule", "crispr", "cytokine")
 
 #: What a hypothesis may predict.
 DIRECTIONS = ("reversal", "none", "agreement")
+
+#: How emission position stands in for magnitude when the model gives none.
+RAMPS = ("linear", "exponential")
 
 
 class ManifestError(ValueError):
@@ -244,8 +247,6 @@ class ModelSpec:
 
     repo: str = "google/cellgemma-e4b"
     revision: str = ""
-    decoder: str = "decoders"
-    decoder_sha256: str = ""
     dialect: str = ""
     turn_prefix: str = ""
     turn_suffix: str = ""
@@ -277,13 +278,21 @@ class StoppingPolicy:
     enough samples have been drawn, because an agent that can move the stopping
     rule while it watches the numbers can stop whenever the numbers look good.
     Declare it, hash it with everything else, and the service obeys it.
+
+    The rule reads only J, the mean pairwise Jaccard overlap of the runs'
+    signed top-``top_k`` genes. Sampling stops once J moves by no more than
+    ``overlap_tolerance`` between consecutive blocks, after at least
+    ``min_blocks_before_stopping`` blocks. The settled J is then called
+    consistent at or above ``overlap_min`` and inconsistent below it. If J is
+    still moving at ``max_runs`` the outcome is exhausted. Nothing here
+    depends on the reversal score or its parameters.
     """
 
     block_size: int = 4
     max_runs: int = 16
     min_blocks_before_stopping: int = 2
-    stable_iqr_max: float = 0.15
-    stable_overlap_min: float = 0.40
+    overlap_tolerance: float = 0.05
+    overlap_min: float = 0.40
     top_k: int = 100
 
     def __post_init__(self) -> None:
@@ -300,6 +309,94 @@ class StoppingPolicy:
                 path="stopping.max_runs",
                 expected=f"an integer of at least block_size ({self.block_size})",
                 got=self.max_runs,
+            )
+        if self.min_blocks_before_stopping < 1:
+            raise ManifestError(
+                "stopping.min_blocks_before_stopping must be at least 1",
+                path="stopping.min_blocks_before_stopping",
+                expected="an integer of 1 or more",
+                got=self.min_blocks_before_stopping,
+            )
+        if not 0.0 <= self.overlap_tolerance < 1.0:
+            raise ManifestError(
+                "stopping.overlap_tolerance must be in [0, 1)",
+                path="stopping.overlap_tolerance",
+                expected="how far J may move between blocks and count as "
+                "settled, e.g. 0.05",
+                got=self.overlap_tolerance,
+            )
+        if not 0.0 <= self.overlap_min <= 1.0:
+            raise ManifestError(
+                "stopping.overlap_min must be in [0, 1]",
+                path="stopping.overlap_min",
+                expected="the settled J at or above which runs are consistent",
+                got=self.overlap_min,
+            )
+        if self.top_k < 1:
+            raise ManifestError(
+                "stopping.top_k must be at least 1",
+                path="stopping.top_k",
+                expected="how many leading genes of each run J compares",
+                got=self.top_k,
+            )
+
+
+@dataclass(frozen=True)
+class ScoringSpec:
+    """Every free parameter of the experimental reversal score, hashed with the rest.
+
+    Read only under ``--experimental-scoring``; it never moves the stopping
+    rule, the outcome or a claim. It stays in the hash so an R reported from
+    two manifests is never compared across different settings.
+
+    ``weight`` is the exponent on each gene's magnitude in the enrichment
+    running sum: 0 is the unweighted Kolmogorov-Smirnov statistic, 1 the
+    GSEA-style weighted one. ``ramp`` is how emission position becomes a
+    magnitude when the model gave only an order: ``linear`` runs from 1 for the
+    first gene emitted to 1/n for the last; ``exponential`` halves every
+    ``half_life`` fraction of the list. When the dialect supplies real
+    magnitudes the ramp is not used, and the result says so.
+
+    ``half_life`` is read only by the exponential ramp, so it must be 0 for
+    the linear one: a hashed number that cannot move the score would make two
+    identical experiments look different.
+    """
+
+    weight: float = 1.0
+    ramp: str = "linear"
+    half_life: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.weight >= 0.0:
+            raise ManifestError(
+                "scoring.weight must be 0 or more",
+                path="scoring.weight",
+                expected="a non-negative number; 1.0 is the GSEA default",
+                got=self.weight,
+            )
+        if self.ramp not in RAMPS:
+            raise ManifestError(
+                f"unknown scoring.ramp {self.ramp!r}",
+                path="scoring.ramp",
+                expected=f"one of: {', '.join(RAMPS)}",
+                got=self.ramp,
+            )
+        if self.ramp == "exponential" and not self.half_life > 0.0:
+            raise ManifestError(
+                "an exponential ramp needs a positive half_life",
+                path="scoring.half_life",
+                expected="a fraction of the list length, e.g. 0.25",
+                got=self.half_life,
+                fix="Set half_life to the fraction of the list over which "
+                "magnitude halves.",
+            )
+        if self.ramp == "linear" and self.half_life != 0.0:
+            raise ManifestError(
+                "half_life has no effect on a linear ramp",
+                path="scoring.half_life",
+                expected="0 when ramp is 'linear'",
+                got=self.half_life,
+                fix="Remove half_life, or set ramp to 'exponential'.",
             )
 
 
@@ -331,6 +428,7 @@ class Manifest:
     model: ModelSpec = field(default_factory=ModelSpec)
     decoding: DecodingSpec = field(default_factory=DecodingSpec)
     stopping: StoppingPolicy = field(default_factory=StoppingPolicy)
+    scoring: ScoringSpec = field(default_factory=ScoringSpec)
     runner: RunnerSpec = field(default_factory=RunnerSpec)
     preamble: str = ""
     notes: str = ""
@@ -418,6 +516,7 @@ class Manifest:
             model=ModelSpec(**data.get("model", {})),
             decoding=DecodingSpec(**data.get("decoding", {})),
             stopping=StoppingPolicy(**data.get("stopping", {})),
+            scoring=ScoringSpec(**data.get("scoring", {})),
             runner=RunnerSpec(**data.get("runner", {})),
             preamble=data.get("preamble", ""),
             notes=data.get("notes", ""),

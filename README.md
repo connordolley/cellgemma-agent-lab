@@ -2,9 +2,9 @@
 
 CellLab runs [CellGemma](https://huggingface.co/google/cellgemma-e4b)
 perturbation predictions repeatedly from a single pinned description of an
-experiment, scores how strongly the predicted transcriptional change opposes a
-disease signature, checks whether the runs agree, and writes a record anyone
-else can re-run.
+experiment, keeps sampling until the runs' agreement stops changing, reports
+the gene set a majority of runs predicted, and writes a record anyone else can
+re-run.
 
 It is a library and a command line tool. It does no reasoning: you, or an
 agent harness such as Claude Code, decide what to test and write it down as a
@@ -19,13 +19,21 @@ Terms are defined in the [glossary](docs/glossary.md).
 ## Why
 
 A single CellGemma run is not a result. Generation is sampled, so the same
-prompt gives a different ranked gene list each time, and the ranking is what
-the score reads. CellLab draws repeatedly until the median score settles or the
-runs are shown to disagree, and reports which happened.
+prompt gives a different ranked gene list each time. CellLab draws in blocks
+and after each one measures J, the mean pairwise Jaccard overlap of the runs'
+signed top-k genes. When J stops moving it stops, and reports whether the runs
+agreed.
+
+J has no free parameter beyond k. That matters because the obvious
+alternative, a reversal score against a disease signature, does: on real
+CellGemma output its weight exponent and ramp shape can flip its sign
+([scoring sensitivity](docs/scoring-sensitivity.md)). So the stopping rule,
+the outcome and the claim are built on overlap alone, and the reversal score
+is kept behind `--experimental-scoring`.
 
 Everything that changes the answer goes in a **manifest**: perturbation, cell
-context, disease signature, model revision, quantization, decoding parameters,
-run count, and the thresholds the result will be judged against. The manifest
+context, model revision, quantization, decoding parameters, run count, and the
+thresholds the result will be judged against. The manifest
 is hashed, and the first 16 characters of the hash are the run set id. That
 lets you:
 
@@ -34,11 +42,11 @@ lets you:
 - **Tell when two results are not comparable.** Change the quantization or the
   token cap and the hash changes.
 - **Check the arithmetic without a GPU.** Records store every raw output, and
-  scores are recomputed from them.
+  overlap and gene sets are recomputed from them.
 - **Catch a moved goalpost.** Stopping rule and thresholds are hashed with the
   manifest, so they are fixed before the first run.
-- **Trust the nulls.** Every evaluated manifest produces a record, including
-  the ones that found nothing.
+- **Keep the messy results.** Every evaluated manifest produces a record and a
+  claim, including inconsistent and exhausted ones.
 - **Spot a control that controls nothing.** A control whose prompt matches the
   lead's would agree perfectly while testing nothing, so `evaluate` refuses it.
 
@@ -56,7 +64,7 @@ Each verb writes exactly one JSON object to stdout; progress goes to stderr.
 | `init` | Scaffold a valid manifest, and optionally smoke-test it |
 | `hash` | sha256 of a file, for a manifest's `sha256` field |
 | `validate` | Check a manifest and print its hash before spending GPU time |
-| `evaluate` | Run it, score it, record it |
+| `evaluate` | Run it until overlap settles, record it (`--experimental-scoring` adds R) |
 | `probe` | Send a raw prompt and show what came back |
 | `prompt` | Print the prompt a manifest renders, and its hash |
 | `reproduce` | Re-run an existing record and compare against it |
@@ -73,17 +81,33 @@ expected and how to fix it, so a caller can patch one field and retry:
  "got": "", "fix": "Name the outcome that would count against the hypothesis, ..."}
 ```
 
-**Result.** `outcome` is `separated` (cleared the control), `null` (did not),
-`unstable` (runs disagreed), `exhausted` (run cap reached undecided) or
-`unscored`. Alongside it: the median reversal score in [-1, 1] (positive means
-reversal), the spread, top-gene overlap between runs, the thresholds used,
-per-run detail, and a comparison with the declared hypothesis. **Read
-`warnings` before the score**: it carries unparsed runs, disagreement, outputs
-that hit the token cap, and anything else that argues against the headline.
+**Result.** `outcome` is `consistent` (J settled at or above
+`stopping.overlap_min`), `inconsistent` (J settled below it) or `exhausted`
+(J was still moving when the run cap was reached). Alongside it, under
+`agreement`: J, J after each block, the consensus gene set G (signed genes in
+the top k of a majority of runs) and the rule that judged them. With a
+control, the control's J and G and their overlap with the lead's G. **Read
+`warnings` first**: it carries unparsed runs, disagreement, outputs that hit
+the token cap, and anything else that argues against the headline.
+
+**Claims.** Each evaluation emits exactly one typed claim: model M, revision
+R, predicts gene set G for perturbation P in context C, with run-to-run
+overlap J, under manifest hash H. G is a node id (`GENESET:` plus a hash of
+the signed set) with the genes alongside. A claim carries no score, no
+disease and no confidence grade; it asserts only what happened.
+
+**Experimental scoring.** `--experimental-scoring` also computes the reversal
+score R in [-1, 1] against the manifest's disease signature, for both arms,
+and reports it under `experimental_scoring` with the `scoring` block it used.
+It is off by default and changes nothing else: not the outcome, not when
+sampling stopped, not the claim. The reason is
+[docs/scoring-sensitivity.md](docs/scoring-sensitivity.md). The hypothesis's
+`expected_direction` and `threshold` are stated in R, so
+`against_declared_hypothesis` is `undecided` without it.
 
 **Records.** `--record-dir` writes a directory named by run set id with the
-manifest, every raw run, and a self-contained `record.json` with scores and
-typed claims. Claims state prediction, never treatment.
+manifest, every raw run, and a self-contained `record.json` with agreement,
+any experimental scores, and the claim.
 
 ## Dialects and backends
 
@@ -172,7 +196,7 @@ cLab evaluate manifest.json --backend http_api
 
 The server receives `{"formatted_prompt", "max_new_tokens", "temperature",
 "seed"}` and returns `{"raw_response", "upregulated_genes",
-"downregulated_genes"}`; `raw_response` is required because the score reads
+"downregulated_genes"}`; `raw_response` is required because overlap reads
 emission order. Timeout defaults to 180 s (`--timeout` or `CELL_LAB_TIMEOUT_S`).
 
 Credentials come from the environment only; manifests have nowhere to hold one,
@@ -196,12 +220,13 @@ from cell_lab.runners.factory import build_runner
 
 manifest = Manifest.load("manifest.json")
 result = evaluate(manifest, build_runner(manifest), record_dir="records/")
-print(result.outcome, result.spread.median, result.warnings)
+print(result.outcome, result.agreement.overlap, result.agreement.gene_set.id)
+print(result.warnings)
 ```
 
 ## Status
 
-150 tests passing. The prompt wrapper and parser are tested against one real
+174 tests passing. The prompt wrapper and parser are tested against one real
 `google/cellgemma-e4b` response from an L4, committed at
 `tests/fixtures/cellgemma_e4b_real_output.json`. It confirmed the `<|turn>`
 wrapper, the `+GENE`/`-GENE` format, hyphenated symbols like `MT-CO1`, and
@@ -209,17 +234,23 @@ strict sign alternation. It also showed the model runs to the token cap rather
 than stopping, at about 10.6 tokens/s in bfloat16, so `max_new_tokens` is the
 dominant cost knob.
 
-Not yet measured: no full screen has been run against the real model, and the
-stability thresholds (`stable_iqr_max` 0.15, `stable_overlap_min` 0.40) are
-placeholders to measure on your own hardware before trusting.
+Not yet measured: no full screen has been run against the real model, so the
+stopping thresholds (`overlap_tolerance` 0.05, `overlap_min` 0.40, `top_k`
+100) are placeholders to measure on your own hardware before trusting.
+
+The reversal score is sensitive to its own parameters: on the real fixture,
+the weight exponent and ramp shape in the manifest's `scoring` block can flip
+the sign of R. That finding is why R is experimental and opt-in. Numbers and
+method are in [docs/scoring-sensitivity.md](docs/scoring-sensitivity.md).
 
 ## Disclaimer
 
 CellLab produces computational predictions from a machine learning model. Its
 output is not experimental evidence, not a validated finding, and not medical
-advice. A high reversal score means a model predicted a transcriptional
-direction in one cell context; it does not mean a compound is safe, effective,
-or appropriate for any condition. Nothing here has been reviewed by any
+advice. A consistent predicted gene set means a model repeatedly predicted
+the same transcriptional change in one cell context; it does not mean a
+compound is safe, effective, or appropriate for any condition. The same holds
+for any experimental reversal score. Nothing here has been reviewed by any
 regulatory body. Do not use it to make clinical, diagnostic, or treatment
 decisions, and do not present its output as a therapeutic claim.
 
